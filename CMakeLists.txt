@@ -2,6 +2,31 @@ cmake_minimum_required(VERSION 3.16)
 project(trading_connectivity_kit LANGUAGES CXX)
 
 option(KIT_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer on C++17 targets" OFF)
+option(KIT_FUZZ "Build only libFuzzer targets (requires clang++)" OFF)
+
+if(KIT_FUZZ)
+    add_library(fix_codec_fuzz STATIC gateway/fix_codec.cpp)
+    target_include_directories(fix_codec_fuzz PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/gateway")
+    set_target_properties(fix_codec_fuzz PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(fix_codec_fuzz PRIVATE -Wall -Wextra -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/fuzz/fuzz_fix.cpp")
+        add_executable(fuzz_fix tests/fuzz/fuzz_fix.cpp)
+        set_target_properties(fuzz_fix PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_link_libraries(fuzz_fix PRIVATE fix_codec_fuzz)
+        target_compile_options(fuzz_fix PRIVATE -Wall -Wextra -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(fuzz_fix PRIVATE -fsanitize=fuzzer,address,undefined)
+    endif()
+    return()
+endif()
 
 enable_testing()
 

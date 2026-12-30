@@ -444,6 +444,7 @@ public:
             }
             sent_history_.clear();
             sent_raw_.clear();
+            in_proc_mono_ms_.clear();
             seq_to_order_.clear();
             seq_to_cancel_.clear();
             session_.restore(1, 1);
@@ -561,10 +562,14 @@ private:
 
     void record_sent(std::uint32_t seq, const std::string& type,
                      const std::string& cl_ord_id, const std::string& orig_id,
-                     std::int64_t sent_ms, const std::string& raw) {
+                     std::int64_t sent_ms, const std::string& raw,
+                     std::int64_t mono_ms = -1) {
         if (seq == 0) return;
         sent_history_.push_back(kit::Sent{seq, type, cl_ord_id, orig_id, sent_ms});
         sent_raw_[seq] = raw;
+        if (mono_ms >= 0) {
+            in_proc_mono_ms_[seq] = mono_ms;
+        }
     }
 
     void replay_journal_record(const kit::Record& rec) {
@@ -604,6 +609,7 @@ private:
         } else if (rec.type == kit::Rec::RESET) {
             sent_history_.clear();
             sent_raw_.clear();
+            in_proc_mono_ms_.clear();
             seq_to_order_.clear();
             seq_to_cancel_.clear();
         }
@@ -873,12 +879,22 @@ private:
 
         const std::uint64_t now_utc_ns = utc_ns_now();
         const std::int64_t now_utc_ms = static_cast<std::int64_t>(now_utc_ns / 1000000ull);
-        const kit::Plan plan = kit::plan_resend(sent_history_, orders_, now_utc_ms,
+        const std::int64_t now_mono_ms = mono_ms_now();
+        // Use monotonic elapsed time for in-process messages (immune to wall-clock steps)
+        // while keeping journal UTC timestamps for messages restored across restarts (§4.4).
+        std::vector<kit::Sent> effective_sent = sent_history_;
+        for (auto& s : effective_sent) {
+            auto mit = in_proc_mono_ms_.find(s.seq);
+            if (mit != in_proc_mono_ms_.end()) {
+                s.sent_ms = now_utc_ms - (now_mono_ms - mit->second);
+            }
+        }
+        const kit::Plan plan = kit::plan_resend(effective_sent, orders_, now_utc_ms,
                                                 cfg_.stale_after_s, cfg_.cancel_stale_after_s,
                                                 begin, end);
 
         auto find_sent_by_order = [&](const std::string& cid, const std::string& type) -> const kit::Sent* {
-            for (const auto& s : sent_history_) {
+            for (const auto& s : effective_sent) {
                 if (s.type == type) {
                     if (type == "D" && s.cl_ord_id == cid) return &s;
                     if (type == "F" && s.orig_id == cid) return &s;
@@ -1047,7 +1063,7 @@ private:
                     if (oit != a.body.end()) orig = oit->second;
                     record_sent(a.seq, a.name, cid, orig,
                                 static_cast<std::int64_t>(now_utc_ns / 1000000ull),
-                                raw);
+                                raw, now_ms);
                     log_wire(raw);
                     tcp_outbuf_ += raw;
                     break;
@@ -1369,6 +1385,7 @@ private:
     std::unordered_map<std::uint32_t, CancelRef> seq_to_cancel_;
     std::vector<kit::Sent> sent_history_;
     std::unordered_map<std::uint32_t, std::string> sent_raw_;
+    std::unordered_map<std::uint32_t, std::int64_t> in_proc_mono_ms_;
     std::uint64_t cl_ord_seq_ = 0;
 
     bool manual_logout_ = false;
