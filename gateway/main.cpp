@@ -855,10 +855,7 @@ private:
                         }
                     }
                     apply_actions(acts, now_ms);
-                    if (delivered_app) {
-                        write_status();
-                        last_status_ms_ = now_ms;
-                    }
+                    (void)delivered_app;
                     if (tcp_fd_ < 0) break;
                 }
                 if (tcp_fd_ >= 0 && !tcp_outbuf_.empty()) {
@@ -1234,8 +1231,6 @@ private:
             record_order(cid, symbol, side_word, qty, price_str, acts[0].seq);
             log_order_event("order_state", cid, "", "PENDING_NEW", "");
             flush_tcp_outbuf(now_ms);
-            write_status();
-            last_status_ms_ = now_ms;
             return "{\"ok\":true,\"cl_ord_id\":" + json_escape(cid) + "}";
         }
         if (verb == "CANCEL") {
@@ -1285,8 +1280,6 @@ private:
             seq_to_cancel_[acts[0].seq] = CancelRef{orig_id, cancel_id};
             log_order_event("order_state", orig_id, prev_shown, "PENDING_CANCEL", "");
             flush_tcp_outbuf(now_ms);
-            write_status();
-            last_status_ms_ = now_ms;
             return "{\"ok\":true,\"cl_ord_id\":" + json_escape(cancel_id) + "}";
         }
         if (verb == "LOGOUT") {

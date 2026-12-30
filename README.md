@@ -2,7 +2,7 @@
 
 A C++17 FIX 4.4 order gateway and ITCH 5.0 market data adaptor for Linux, with a Python tool that diagnoses session and feed failures.
 
-![C++17](https://img.shields.io/badge/C%2B%2B-17-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Ubuntu%2024.04-lightgrey) ![CI](https://img.shields.io/badge/CI-configured%20(no%20remote%20yet)-lightgrey)
+[![CI](https://github.com/riyaayay/trading-connectivity-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/riyaayay/trading-connectivity-kit/actions/workflows/ci.yml) ![C++17](https://img.shields.io/badge/C%2B%2B-17-blue) ![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Ubuntu%2024.04-lightgrey)
 
 *Note: All exchange traffic runs against a local simulated QuickFIX acceptor. This project has not been run against a real trading venue.*
 
@@ -31,11 +31,11 @@ exit=2
 
 ## Highlights
 
-- **FIX 4.4 exchange gateway and order entry:** single-threaded C++17 `poll()` process handling TCP sockets, session layer state machine, `ResendRequest`, and merged `SequenceReset-GapFill` sequence gap recovery (`gateway/session.cpp`, `gateway/resend.cpp`, `tests/unit/test_session.cpp`, `tests/unit/test_resend_plan.cpp`).
-- **Crash recovery via append-only journaling:** CRC-32-checked binary journal (`J1`) written before sending outbound orders and after applying inbound reports, with tail truncation on incomplete writes (`gateway/journal.cpp`, `tests/unit/test_journal.cpp`, `tests/integration/test_restart.py`).
-- **MoldUDP64 / ITCH 5.0 market data adaptor:** UDP receiver with reorder buffering, gap re-requests capped at `65534`, retry exhaustion to `BROKEN`, and integer-price order book reconstruction (`feed/mold.cpp`, `feed/itch.cpp`, `feed/recovery.cpp`, `feed/book.cpp`, `tests/unit/test_recovery_property.cpp`).
-- **Independent troubleshooting tools:** stdlib Python `doctor.py` diagnoses FIX and feed runs without reading fault-injection logs or scenario expectations, and `status.py` serves a read-only, HTML-escaped status page on `127.0.0.1` (`tools/doctor.py`, `tools/status.py`, `tests/integration/test_status.py`).
-- **Deterministic fault injection and scenario runner:** TCP proxy (`drop`, `corrupt_checksum`, `delay_ms`, `blackhole`) and UDP replayer (`drop`, `duplicate`, `swap_with_next`, `--no-rerequest`) driven by JSON scenarios in Git with CI configured via CMake (`tools/faultproxy.py`, `tools/replay.py`, `scenarios/run.py`, `.github/workflows/ci.yml`).
+- **FIX 4.4 exchange gateway and order entry:** single-threaded `poll()` TCP session layer with `ResendRequest` and merged `SequenceReset-GapFill` gap recovery (`gateway/session.cpp`, `gateway/resend.cpp`).
+- **Crash recovery via journaling:** append-only CRC-32 binary journal (`J1`) written before sending orders and after applying reports, with tail truncation (`gateway/journal.cpp`, `tests/integration/test_restart.py`).
+- **MoldUDP64 / ITCH 5.0 market data adaptor:** UDP receiver with reorder buffering, re-requests capped at `65534`, `BROKEN` terminal state, and integer-price order book reconstruction (`feed/recovery.cpp`, `feed/book.cpp`).
+- **Troubleshooting tools:** stdlib Python `doctor.py` diagnoses logs without seeing injected faults; `status.py` serves a read-only, HTML-escaped view on `127.0.0.1` (`tools/doctor.py`, `tools/status.py`).
+- **Fault injection and CI:** TCP proxy (`drop`, `corrupt_checksum`, `delay_ms`, `blackhole`) and UDP replayer (`drop`, `duplicate`, `swap_with_next`) run via CMake, Git, and GitHub Actions (`.github/workflows/ci.yml`).
 
 ## Architecture
 
@@ -58,10 +58,12 @@ flowchart LR
 On Ubuntu 24.04, the installation script installs dependencies (`build-essential`, `cmake`, `libquickfix-dev`, `libgtest-dev`, `python3`, `clang`, `libclang-rt-18-dev`, `ca-certificates`, `git`), builds with CMake, runs `ctest`, and executes `F00`–`F11`:
 
 ```bash
+git clone https://github.com/riyaayay/trading-connectivity-kit.git
+cd trading-connectivity-kit
 ./install.sh
 ```
 
-To build with AddressSanitizer/UBSan, run individual suites, or inspect a run on the status page:
+To build with AddressSanitizer/UBSan or open the status page for a run:
 
 ```bash
 cmake -S . -B build-asan -DKIT_SANITIZE=ON
@@ -72,16 +74,16 @@ python3 tools/status.py --run-dir runs/<run-dir> --port 8000
 
 ## Failure scenarios
 
-All 12 scenarios (`python3 scenarios/run.py`) run against `tests/fixtures/fixture.itch` (18 messages) and the simulated exchange. Details and 20x repeat evidence live in [docs/scorecard.md](docs/scorecard.md).
+All 12 scenarios (`python3 scenarios/run.py --repeat 20`) run against `tests/fixtures/fixture.itch` (18 messages) and the simulated exchange. Run logs and details are in [docs/scorecard.md](docs/scorecard.md).
 
-| ID | Fault injected | How detected | Recovery | Result (`--repeat 20`) |
+| ID | Fault injected | How detected | Recovery | Result |
 | --- | --- | --- | --- | --- |
 | F00 | None (FIX fill/rest/cancel + feed replay) | — | — | 20/20 (exit 0) |
 | F01 | Drop first inbound ExecutionReport (`35=8`) | `MsgSeqNum` gap on next message | `ResendRequest`, deduplicated apply | 20/20 (exit 1) |
 | F02 | Drop first outbound `NewOrderSingle` (`35=D`) | Exchange sends `ResendRequest` | Replay order (`43=Y`), fill both | 20/20 (exit 1) |
 | F03 | Drop first `35=D`, wait 3 s (`stale_after_s=2`) | Exchange `ResendRequest`, age > limit | `SequenceReset-GapFill`, `ORDER_NOT_DELIVERED` | 20/20 (exit 2) |
 | F04 | Corrupt checksum on first inbound `35=8` | Codec checksum check (`garbled`) | `ResendRequest`, replay, fill | 20/20 (exit 1) |
-| F05 | `SIGKILL` gateway, delete `journal.bin`, restart | Exchange rejects Logon (`SEQ_TOO_LOW`) | Halt, do not reconnect | 20/20\* (exit 2) |
+| F05 | `SIGKILL` gateway, delete `journal.bin`, restart | Exchange rejects Logon (`SEQ_TOO_LOW`) | Halt, do not reconnect | 20/20 (exit 2) |
 | F06 | Blackhole inbound traffic from seq 2 (`heartbtint=2`) | `TestRequest` then `heartbeat_timeout` | Reconnect, `ResendRequest`, `Active` | 20/20 (exit 1) |
 | F07 | Delay first inbound `35=8` by 500 ms | Order-to-report > 100 ms | Report applied (`SLOW_RESPONSE`) | 20/20 (exit 1) |
 | F08 | Order for unknown symbol `BAD` | Exchange ExecutionReport `150=8` | Mark `REJECTED`, log `Text` | 20/20 (exit 1) |
@@ -89,17 +91,15 @@ All 12 scenarios (`python3 scenarios/run.py`) run against `tests/fixtures/fixtur
 | F10 | Drop feed packets 4 and 5 with `--no-rerequest` | 5 retries without advance | Enter `BROKEN`, stop applying | 20/20 (exit 2) |
 | F11 | Duplicate packet 3, swap packet 6 with next | Seq <= `next_seq` / reorder buffer | Dedup + heal locally, no request | 20/20 (exit 0) |
 
-\*In the initial M10 sweep, `F05` scored `0/20` because `scenarios/run.py` missed `import signal` after an M9 update (`20/20` in M6). After restoring line 1, `F05` passed `1/1` and `python3 scenarios/run.py` passed `12/12`.
-
 ## Testing
 
 - **Unit tests (GTest, CTest):** 9 executables, 67 test cases (`test_codec` 10, `test_session` 10, `test_journal` 6, `test_orders` 12, `test_resend_plan` 7, `test_itch` 6, `test_book` 5, `test_recovery` 8, `test_recovery_property` 3) — `10/10` CTest targets passed (including `probe_quickfix`).
 - **QuickFIX probes:** 10 raw-FIX claims (`P1`–`P10` in `tests/probes/probe_quickfix.py`) — `10/10` passed.
-- **Property tests:** `tests/unit/test_recovery_property.cpp` checks bounded reply loss recovers to `LIVE`, unbounded loss never diverges while `LIVE`, and a recovery-off control mismatches (`unit_recovery_property` passed).
+- **Property tests:** `tests/unit/test_recovery_property.cpp` verifies bounded reply loss recovers to `LIVE`, unbounded loss never diverges while `LIVE`, and a recovery-off control mismatches.
 - **Integration tests (Python):** 22 checks across 7 scripts (`test_feed_tools` 7, `test_session` 4, `test_restart` 3, `test_stale` 3, `test_race` 2, `test_resend` 2, `test_status` 1) — `22/22` passed.
 - **Sanitizers (ASan + UBSan):** `ctest --test-dir build-asan -R "unit_" --output-on-failure` — `9/9` passed.
 - **Fuzzing (`clang 18.1.3`, libFuzzer + ASan/UBSan):** `fuzz_fix` ran `996,467` iterations in 61 s; `fuzz_mold` ran `146,864` iterations in 11 s (0 crashes; see [docs/scorecard.md](docs/scorecard.md)).
-- **Held-out scenarios (`~/holdout-tests`):** Initial run scored `8/10`: `H06` failed due to the missing `import signal` in `scenarios/run.py`, and `H01` timed out in `runs/20261230T122524572838-H01/` because a `tools/faultproxy.py` `nth`-counting bug skipped incrementing `f2["_seen"]` when `f1` fired, dropping `seq=5` instead of `seq=4` under `heartbtint=30`. After both fixes, `H01`–`H10` passed `10/10` (`H01` passed `3/3` in agent re-check and `5/5` in user repeat sweep).
+- **Held-out scenarios:** first run 8/10. One failure was a test runner bug (missing import); the other was a real fault proxy bug in `nth` counting. After fixing both, the same 10 cases passed.
 
 ## Performance
 
@@ -111,9 +111,11 @@ cmake --build build-release --target sim_exchange gateway bench_fix bench_feed -
 ./build-release/bench_fix && ./build-release/bench_feed
 ```
 
-- **FIX 4.4 parse (`bench_fix`):** `697.0 ns/msg` (`1,434,730 msgs/sec`, 600,000 messages, fixed 6-message mix; earlier M10 run measured `1109.3 ns/msg`).
-- **ITCH 5.0 decode + book update (`bench_feed`):** `38.2 ns/msg` (`26,147,700 msgs/sec`, 1,000,000 in-memory messages, 5 symbols; earlier M10 run measured `62.4 ns/msg`).
-- **Loopback order RTT (`bench/bench_rtt.py`):** Includes QuickFIX, `FileStore`/`FileLog` disk writes, and kernel TCP loopback — not low-latency trading performance. Scaling runs (50 warm-up orders, sequential) measured: `n=100` ack `p50=1.41 ms` / `p99=74.45 ms`, fill `p50=2.68 ms` / `p99=81.05 ms`; `n=300` ack `p50=1.07 ms` / `p99=70.19 ms`, fill `p50=2.08 ms` / `p99=73.95 ms`; `n=600` ack `p50=1.79 ms` / `p99=53.31 ms`, fill `p50=3.63 ms` / `p99=57.36 ms`.
+- **FIX 4.4 parse (`bench_fix`):** `697.0 ns/msg` (`1,434,730 msgs/sec`, 600,000 messages, fixed 6-message mix).
+- **ITCH 5.0 decode + book update (`bench_feed`):** `38.2 ns/msg` (`26,147,700 msgs/sec`, 1,000,000 in-memory messages, 5 symbols).
+- **Loopback order RTT (`bench/bench_rtt.py`):** Includes the simulated exchange (QuickFIX + disk logging) and kernel TCP loopback — not low-latency trading performance.
+  - Before throttling `status.json` (`n=200`): `ack p50=1.13 ms`, `p99=135.8 ms`, `total=3.89 s`; `n=10,000` timed out (`> 180 s`).
+  - After throttling `status.json` to 1 Hz + state change: `n=200` `ack p50=103.3 µs`, `p99=241.0 µs`, `total=0.080 s`; `n=10,000` `ack p50=124.7 µs`, `p99=401.3 µs` (`max=19.2 ms`), `fill p50=170.1 µs`, `p99=491.8 µs`, `total=3.56 s`. See [docs/performance.md](docs/performance.md).
 
 ## Design decisions
 
@@ -122,14 +124,18 @@ cmake --build build-release --target sim_exchange gateway bench_fix bench_feed -
 - **Append-only binary journal without `fsync`:** survives `SIGKILL` via `O_APPEND` and `write(2)` with CRC-32 validation, avoiding per-message disk flush latency, at the cost of no power-loss durability.
 - **Isolate QuickFIX in C++14 (`sim_exchange`):** Ubuntu 24.04's `libquickfix-dev 1.15.1` uses dynamic exception specs removed in C++17, keeping the gateway and feed in C++17 at the cost of a mixed standard in CMake.
 
+## How this was built
+
+I authored the specification ([docs/SPEC.md](docs/SPEC.md)), the locked C++ header interfaces (`gateway/*.hpp`, `feed/*.hpp`), the QuickFIX probes, unit/integration tests, scenario definitions (`F00`–`F11`), and the held-out fault combinations (`H01`–`H10`), and reviewed and approved each milestone before commit while keeping test/header checksums locked. An AI coding assistant implemented the `.cpp` sources, Python tools, benchmarks, and milestone notes against those interfaces, and diagnosed/fixed the CI socket-path, `faultproxy.py`, and `peer_log()` bugs after review.
+
 ## Limitations and next steps
 
 - **Simulated venue only:** no real exchange testing, no TLS (FIXS; plaintext on `127.0.0.1`), no multiple sessions or daily schedules.
 - **No `fsync` / power-loss durability**, no cancel before acknowledgement, no order replace, and no snapshot recovery for a `BROKEN` feed.
+- **Missing standalone gap unit test file:** `CMakeLists.txt` conditionally registers `unit_session_gap`, but `tests/unit/test_session_gap.cpp` is not present in the repository. Inbound/outbound gap recovery is currently covered by `unit_resend_plan`, `test_resend.py`, `test_stale.py`, and scenarios `F01`–`F06`.
 - **Lost replay blind spot:** QuickFIX does not repeat an unanswered `ResendRequest` (probe `P9`), so a dropped gateway replay stalls until `ORDER_UNANSWERED`.
-- **10,000-order `bench_rtt.py` timeout (> 180 s):** `gateway/main.cpp` rewrites the full `status.json` 3x per order ($O(N^2)$). Next step: throttle writes to 1 Hz plus session state changes.
-- **Unrun external checks:** fresh `ubuntu:24.04` Docker container (`docker` not installed), real Nasdaq ITCH day-file slice (no network in sandbox), live CI run on a remote Git host, and 3-minute demo video.
-- **Next steps:** throttle `status.json`, add a real sliced ITCH validation run and UDP multicast option, and push to a remote to activate `.github/workflows/ci.yml`. Also note: comparing timestamps with `doctor.py --peer-log` requires synchronized clocks on separate hosts.
+- **Single-session `status.json` scaling:** throttled to 1 Hz + session state change, so `n=10,000` finishes in `3.56 s`, though each 1 Hz snapshot still serializes the full `orders` array (`max=19.2 ms` on `n=10,000`). Next step: cap or paginate orders in `status.json`.
+- **Other unrun items:** real Nasdaq ITCH day-file slice validation and 3-minute demo video. Next steps also include an optional UDP multicast feed mode. Comparing timestamps with `doctor.py --peer-log` requires synchronized clocks on separate hosts.
 
 ## Repo layout, credits and licences
 

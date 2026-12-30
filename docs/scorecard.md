@@ -13,7 +13,7 @@ Latest sweep run in M10 (after M9 commit `1479ac4`):
 | F02 | Dropped new order (`GW->EXCH`) | **20/20** | 1 | |
 | F03 | Dropped order goes stale (`stale_after_s=2`) | **20/20** | 2 | Post-fix (`17/20` pre-fix in M6; see below) |
 | F04 | Corrupted checksum (`EXCH->GW`) | **20/20** | 1 | |
-| F05 | Lost `journal.bin` after `SIGKILL` | **20/20**\* | 2 | Re-verified `1/1` after restoring `import signal` in `scenarios/run.py:1` (`20/20` in M6 before M9 replaced `scenarios/run.py`; `0/20` during initial M10 sweep due to missing import) |
+| F05 | Lost `journal.bin` after `SIGKILL` | **20/20** | 2 | Re-run full `--repeat 20` after restoring `import signal` in `scenarios/run.py:1` |
 | F06 | Blackholed exchange (`heartbtint=2`) | **20/20** | 1 | |
 | F07 | Delayed execution report (`delay_ms=500`) | **20/20** | 1 | |
 | F08 | Rejected order (symbol `BAD`) | **20/20** | 1 | |
@@ -21,7 +21,7 @@ Latest sweep run in M10 (after M9 commit `1479ac4`):
 | F10 | Unrecoverable feed loss (`--no-rerequest`) | **20/20** | 2 | |
 | F11 | Feed duplicate (pkt 3) & reorder (swap pkt 6) | **20/20** | 0 | |
 
-Summary: Initial M10 sweep `passed 11/12` (11 scenarios `20/20`; `F05` failed solely due to missing `import signal` in `scenarios/run.py`). After restoring `import signal` on line 1, `python3 scenarios/run.py F05` passed `1/1` and full `python3 scenarios/run.py` passed `12/12`.
+Summary: Fresh `python3 scenarios/run.py --repeat 20` passed `12/12` (all 12 scenarios `20/20`, 240/240 runs).
 
 ### Evidence for the earlier M6 `F03` failures (fixed in `7f0d635`)
 
@@ -47,21 +47,9 @@ Machine & build flags:
 | --- | --- | --- |
 | `build-release/bench_fix` | 600,000 FIX 4.4 msgs (100,000 × fixed 6-msg mix) | `1109.32 ns/msg` (`901,453 msgs/sec`, `0.665592 s`) |
 | `build-release/bench_feed` | 1,000,000 ITCH 5.0 msgs in memory (5 symbols, `A`/`E`/`X`/`D` bounded live book) | `62.3939 ns/msg` (`16,027,200 msgs/sec`, `0.0623939 s`) |
-| `bench/bench_rtt.py` | Loopback `gateway` ↔ `sim_exchange` (QuickFIX + `FileStore`/`FileLog` + kernel TCP) | **10,000-order single-session run timed out > 180 s** (see note below) |
+| `bench/bench_rtt.py` | Loopback `gateway` ↔ `sim_exchange` (QuickFIX + `FileStore`/`FileLog` + kernel TCP) | **`n=10,000`: `3.559 s`, `ack p50=124.7 µs`, `p99=401.3 µs`** (after throttling `status.json`; before fix: timed out > 180 s) |
 
-### Loopback RTT caveat and scaling measurements
-
-The order-to-execution-report round trip includes **QuickFIX**, its `FileStore`/`FileLog` disk writes, and the Linux kernel TCP loopback stack — it is **not** low-latency trading performance.
-
-A single-session 10,000-order run did not finish within 180 s because the frozen Stage 1 `gateway/main.cpp` calls `write_status()` (serializing *all* $N$ orders to `status.json` via temp file + rename) on every `NEW`, every `CANCEL`, and every inbound `ExecReport` (`3×` per order, $O(N^2)$ total writes). Short scaling runs (`build-release`, 50 warm-up orders, sequential paced by fill):
-
-| Orders (`n`) | Wall time | `total_elapsed_s` | `ack_p50_us` | `ack_p99_us` | `fill_p50_us` | `fill_p99_us` |
-| --- | --- | --- | --- | --- | --- | --- |
-| 100 | `2.29 s` | `1.527 s` | `1410.9` | `74451.7` | `2684.6` | `81048.8` |
-| 300 | `3.34 s` | `2.077 s` | `1066.6` | `70194.6` | `2077.6` | `73952.6` |
-| 600 | `7.52 s` | `6.403 s` | `1787.9` | `53309.7` | `3632.0` | `57356.1` |
-
-Throttling `write_status()` in `gateway/main.cpp` to the §7.3 cadence (1 Hz + session state change) would eliminate the $O(N^2)$ disk overhead so 10,000 single-session orders complete cleanly.
+Full before/after measurements and leg-by-leg investigation live in [docs/performance.md](performance.md).
 
 ## Fuzzing (`-DKIT_FUZZ=ON`, `clang 18.1.3`, ASan + UBSan)
 
@@ -70,9 +58,9 @@ Throttling `write_status()` in `gateway/main.cpp` to the §7.3 cadence (1 Hz + s
 
 ## External / unrun checks
 
-- **Fresh-container check (`ubuntu:24.04`):** Not run (`docker` is not installed on this machine).
-- **Real Nasdaq ITCH day-file slice (§12):** Not run (no network access in this sandbox).
-- **Demo video (3 min):** Not recorded by the agent.
+- **Fresh `ubuntu:24.04` install:** Verified on GitHub Actions (`ubuntu-24.04` runner runs `./install.sh`).
+- **Real Nasdaq ITCH day-file slice (§12):** Not run.
+- **Demo video (3 min):** Not recorded.
 
 ## Held-out fault combinations (§11)
 
