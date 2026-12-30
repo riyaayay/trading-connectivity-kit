@@ -33,12 +33,28 @@ add_library(fix_codec STATIC gateway/fix_codec.cpp)
 target_include_directories(fix_codec PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/gateway")
 kit_configure_cxx17(fix_codec)
 
+add_library(session STATIC gateway/session.cpp)
+target_link_libraries(session PUBLIC fix_codec)
+kit_configure_cxx17(session)
+
+add_executable(gateway gateway/main.cpp)
+target_link_libraries(gateway PRIVATE session fix_codec Threads::Threads)
+kit_configure_cxx17(gateway)
+
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_codec.cpp")
     find_package(GTest REQUIRED)
     add_executable(unit_codec tests/unit/test_codec.cpp)
     target_link_libraries(unit_codec PRIVATE fix_codec GTest::gtest_main Threads::Threads)
     kit_configure_cxx17(unit_codec)
     add_test(NAME unit_codec COMMAND unit_codec)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_session.cpp")
+    find_package(GTest REQUIRED)
+    add_executable(unit_session tests/unit/test_session.cpp)
+    target_link_libraries(unit_session PRIVATE session fix_codec GTest::gtest_main Threads::Threads)
+    kit_configure_cxx17(unit_session)
+    add_test(NAME unit_session COMMAND unit_session)
 endif()
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/probes/probe_quickfix.py")
