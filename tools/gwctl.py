@@ -24,7 +24,17 @@ def send_command(run_dir: str, line: str) -> dict:
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(5.0)
     try:
-        s.connect(sock_path)
+        if len(sock_path.encode("utf-8")) <= 107:
+            s.connect(sock_path)
+        else:
+            # Linux AF_UNIX sun_path is capped at 107 bytes + NUL; connect via basename.
+            cwd_fd = os.open(".", os.O_RDONLY)
+            try:
+                os.chdir(os.path.dirname(sock_path))
+                s.connect(os.path.basename(sock_path))
+            finally:
+                os.fchdir(cwd_fd)
+                os.close(cwd_fd)
         s.sendall(payload)
         chunks = []
         while True:

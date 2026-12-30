@@ -366,11 +366,6 @@ public:
     }
 
     int init() {
-        if (sock_path_.size() > sizeof(sockaddr_un::sun_path) - 1) {
-            std::cerr << "gateway error: unix socket path exceeds 107 bytes: "
-                      << sock_path_ << " (" << sock_path_.size() << " bytes)\n";
-            return 3;
-        }
         if (!mkdir_p(gw_dir_)) {
             std::cerr << "gateway error: cannot create directory " << gw_dir_
                       << ": " << std::strerror(errno) << "\n";
@@ -707,8 +702,33 @@ private:
         ::unlink(sock_path_.c_str());
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
-        std::memcpy(addr.sun_path, sock_path_.c_str(), sock_path_.size() + 1);
-        if (::bind(ctl_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        int bind_rc = -1;
+        int bind_errno = 0;
+        if (sock_path_.size() <= sizeof(sockaddr_un::sun_path) - 1) {
+            std::memcpy(addr.sun_path, sock_path_.c_str(), sock_path_.size() + 1);
+            bind_rc = ::bind(ctl_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+            bind_errno = errno;
+        } else {
+            // Linux sockaddr_un::sun_path is limited to 108 bytes (107 + NUL);
+            // bind using the short basename after temporarily entering gw_dir_.
+            const char* base = "gw.sock";
+            const int saved_cwd = ::open(".", O_RDONLY | O_DIRECTORY);
+            if (saved_cwd < 0) {
+                bind_errno = errno;
+            } else if (::chdir(gw_dir_.c_str()) != 0) {
+                bind_errno = errno;
+                ::close(saved_cwd);
+            } else {
+                std::memcpy(addr.sun_path, base, std::strlen(base) + 1);
+                bind_rc = ::bind(ctl_fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr));
+                bind_errno = errno;
+                const int restore_rc = ::fchdir(saved_cwd);
+                (void)restore_rc;
+                ::close(saved_cwd);
+            }
+        }
+        if (bind_rc != 0) {
+            errno = bind_errno;
             std::cerr << "gateway error: bind " << sock_path_ << " failed: "
                       << std::strerror(errno) << "\n";
             return false;
