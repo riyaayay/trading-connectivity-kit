@@ -1,0 +1,44 @@
+{
+    "name": "F10",
+    "feed": {
+        "no_rerequest": true,
+        "faults": [
+            {
+                "id": "f1",
+                "packet": 4,
+                "action": "drop"
+            },
+            {
+                "id": "f2",
+                "packet": 5,
+                "action": "drop"
+            }
+        ],
+        "expect": {
+            "adaptor_exit": 2,
+            "status": {
+                "state": "BROKEN",
+                "next_seq": 7,
+                "requests_sent": 5
+            },
+            "book": [
+                "AAA,10.0000,100,10.0500,200,BROKEN,6",
+                "BBB,20.0000,300,,,BROKEN,6"
+            ]
+        }
+    },
+    "expect": {
+        "exit_code": 2,
+        "findings": [
+            {
+                "code": "FEED_UNRECOVERED",
+                "severity": "action",
+                "cause": "rerequest_unanswered",
+                "confidence": "confirmed",
+                "direction": "FEED->ADAPTOR",
+                "seq_first": 7,
+                "seq_last": 10
+            }
+        ]
+    }
+}

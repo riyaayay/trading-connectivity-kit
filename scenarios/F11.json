@@ -1,0 +1,45 @@
+{
+    "name": "F11",
+    "feed": {
+        "faults": [
+            {
+                "id": "f1",
+                "packet": 3,
+                "action": "duplicate"
+            },
+            {
+                "id": "f2",
+                "packet": 6,
+                "action": "swap_with_next"
+            }
+        ],
+        "expect": {
+            "adaptor_exit": 0,
+            "status": {
+                "state": "LIVE",
+                "next_seq": 19,
+                "requests_sent": 0
+            },
+            "book": [
+                "AAA,10.0200,100,10.0500,150,LIVE,18",
+                "BBB,20.0500,10,20.0800,500,LIVE,18"
+            ]
+        }
+    },
+    "expect": {
+        "exit_code": 0,
+        "findings": [
+            {
+                "code": "FEED_SEQUENCING",
+                "severity": "info",
+                "cause": "duplicate_or_reordered_packets",
+                "confidence": "confirmed",
+                "direction": "FEED->ADAPTOR",
+                "details": {
+                    "duplicate_packets": 1,
+                    "reorders_healed": 1
+                }
+            }
+        ]
+    }
+}

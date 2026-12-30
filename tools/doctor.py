@@ -680,6 +680,98 @@ def apply_gw_rules(wire: list, gw_events: list, peer_wire):
     return findings
 
 
+def apply_feed_rules(feed_events: list, feed_status):
+    findings = []
+    if not feed_events and feed_status is None:
+        return findings
+
+    dup_events = [e for e in feed_events if e.get("event") == "feed_duplicate"]
+    reorder_events = [e for e in feed_events if e.get("event") == "feed_reorder_healed"]
+    gap_events = [e for e in feed_events if e.get("event") == "feed_gap"]
+    rec_events = [e for e in feed_events if e.get("event") == "feed_recovered"]
+    broken_events = [e for e in feed_events if e.get("event") == "feed_broken"]
+
+    rx_dropped = int(feed_status.get("rx_dropped", 0)) if feed_status else 0
+    dup_count = int(feed_status.get("duplicate_packets", len(dup_events))) if feed_status else len(dup_events)
+    reorder_count = int(feed_status.get("reorders_healed", len(reorder_events))) if feed_status else len(reorder_events)
+
+    # Track unrecovered gaps so we emit FEED_UNRECOVERED only (no FEED_GAP) for them.
+    broken_ranges = set()
+    for ev in broken_events:
+        sf = ev.get("seq_first")
+        sl = ev.get("seq_last")
+        broken_ranges.add((sf, sl))
+        findings.append({
+            "code": "FEED_UNRECOVERED",
+            "severity": "action",
+            "cause": "rerequest_unanswered" if ev.get("reason") != "buffer_limit" else "buffer_limit",
+            "confidence": "confirmed",
+            "direction": "FEED->ADAPTOR",
+            "seq_first": sf,
+            "seq_last": sl,
+            "orders": [],
+            "evidence": [f"feed/events.jsonl:{ev['_line']}"],
+            "next_step": "Restart the feed; treat every book as wrong",
+            "details": {
+                "requests": ev.get("requests", 0),
+                "reason": ev.get("reason", ""),
+            },
+        })
+
+    for i, gev in enumerate(gap_events):
+        sf = gev.get("seq_first")
+        sl = gev.get("seq_last")
+        if (sf, sl) in broken_ranges:
+            continue
+        rev = rec_events[i] if i < len(rec_events) else None
+        if rev is None and broken_events:
+            continue
+        ev_list = [f"feed/events.jsonl:{gev['_line']}"]
+        details = {}
+        if rev is not None:
+            ev_list.append(f"feed/events.jsonl:{rev['_line']}")
+            details["types"] = rev.get("types", {})
+            details["symbols"] = sorted(rev.get("symbols", []))
+            if "ms" in rev:
+                details["ms"] = rev["ms"]
+        cause = "dropped_in_receive_buffer" if rx_dropped > 0 else "not_received"
+        confidence = "likely" if rx_dropped > 0 else "unknown"
+        findings.append({
+            "code": "FEED_GAP",
+            "severity": "warn",
+            "cause": cause,
+            "confidence": confidence,
+            "direction": "FEED->ADAPTOR",
+            "seq_first": sf,
+            "seq_last": sl,
+            "orders": [],
+            "evidence": ev_list,
+            "next_step": "None",
+            "details": details,
+        })
+
+    if dup_count > 0 or reorder_count > 0:
+        ev_list = [f"feed/events.jsonl:{e['_line']}" for e in (dup_events + reorder_events)]
+        findings.append({
+            "code": "FEED_SEQUENCING",
+            "severity": "info",
+            "cause": "duplicate_or_reordered_packets",
+            "confidence": "confirmed",
+            "direction": "FEED->ADAPTOR",
+            "seq_first": None,
+            "seq_last": None,
+            "orders": [],
+            "evidence": ev_list,
+            "next_step": "None",
+            "details": {
+                "duplicate_packets": dup_count,
+                "reorders_healed": reorder_count,
+            },
+        })
+
+    return findings
+
+
 def diagnose(run_dir: str, peer_log: str = None) -> dict:
     if not os.path.isdir(run_dir):
         raise RuntimeError(f"run directory does not exist: {run_dir}")
@@ -693,7 +785,7 @@ def diagnose(run_dir: str, peer_log: str = None) -> dict:
     gw_sender = find_gw_sender(run_dir, gw_events)
     wire = read_wire_log(os.path.join(gw_dir, "wire.log"), gw_sender) if os.path.isdir(gw_dir) else []
     _gw_status = read_status(os.path.join(gw_dir, "status.json")) if os.path.isdir(gw_dir) else None
-    _feed_status = read_status(os.path.join(feed_dir, "status.json")) if os.path.isdir(feed_dir) else None
+    feed_status = read_status(os.path.join(feed_dir, "status.json")) if os.path.isdir(feed_dir) else None
 
     peer_wire = None
     if peer_log is not None:
@@ -701,7 +793,7 @@ def diagnose(run_dir: str, peer_log: str = None) -> dict:
             raise RuntimeError(f"peer log does not exist: {peer_log}")
         peer_wire = read_wire_log(peer_log, gw_sender, rel_label=os.path.basename(peer_log))
 
-    findings = apply_gw_rules(wire, gw_events, peer_wire)
+    findings = apply_gw_rules(wire, gw_events, peer_wire) + apply_feed_rules(feed_events, feed_status)
     findings.sort(key=lambda f: -SEVERITY_RANK.get(f["severity"], 0))
     exit_code = max((SEVERITY_RANK.get(f["severity"], 0) for f in findings), default=0)
 

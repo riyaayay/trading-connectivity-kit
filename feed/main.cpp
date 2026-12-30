@@ -20,8 +20,10 @@
 #include <cstring>
 #include <ctime>
 #include <iostream>
-#include <sstream>
+#include <map>
+#include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -260,7 +262,6 @@ public:
             return 3;
         }
 
-        // Bind data UDP socket.
         data_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
         if (data_fd_ < 0) {
             std::cerr << "adaptor error: data socket failed: " << std::strerror(errno) << "\n";
@@ -290,7 +291,6 @@ public:
             return 3;
         }
 
-        // Create re-request UDP socket.
         req_fd_ = ::socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
         if (req_fd_ < 0) {
             std::cerr << "adaptor error: rerequest socket failed: " << std::strerror(errno) << "\n";
@@ -325,7 +325,7 @@ public:
                 pollfd{data_fd_, POLLIN, 0},
                 pollfd{req_fd_, POLLIN, 0},
             };
-            const int rc = ::poll(fds, 2, 20);
+            const int rc = ::poll(fds, 2, 10);
             if (rc < 0) {
                 if (errno == EINTR) continue;
                 std::cerr << "adaptor poll error: " << std::strerror(errno) << "\n";
@@ -341,7 +341,12 @@ public:
                 drain_socket(req_fd_, now_ms, saw_eos);
             }
 
-            handle_out(recovery_.on_tick(now_ms));
+            const kit::Feed prev_state = recovery_.state();
+            handle_out(recovery_.on_tick(now_ms), now_ms, nullptr, true);
+            if (recovery_.state() != prev_state) {
+                write_status();
+                last_status_ms_ = now_ms;
+            }
 
             if (now_ms - last_status_ms_ >= 1000) {
                 write_status();
@@ -401,7 +406,23 @@ private:
                 saw_eos = true;
             }
             const kit::Feed prev_state = recovery_.state();
-            handle_out(recovery_.on_packet(pkt, now_ms));
+            const std::uint64_t prev_next = recovery_.next_seq();
+            const kit::Out out = recovery_.on_packet(pkt, now_ms);
+
+            if (prev_state == kit::Feed::LIVE && recovery_.state() == kit::Feed::WAITING) {
+                reorder_first_ = prev_next;
+                reorder_last_ = (pkt.seq > prev_next) ? (pkt.seq - 1) : prev_next;
+            }
+            if (pkt.count > 0 && pkt.count != 0xFFFFu) {
+                for (std::size_t i = 0; i < pkt.messages.size(); ++i) {
+                    const std::uint64_t s = pkt.seq + i;
+                    if (s >= recovery_.next_seq() && recovery_.state() != kit::Feed::BROKEN) {
+                        pending_seqs_.insert(s);
+                    }
+                }
+            }
+
+            handle_out(out, now_ms, &pkt, false);
             if (recovery_.state() != prev_state) {
                 write_status();
                 last_status_ms_ = now_ms;
@@ -409,12 +430,38 @@ private:
         }
     }
 
-    void handle_out(const kit::Out& out) {
+    void track_gap_msg(std::uint64_t seq, const kit::ItchMsg& m) {
+        if (!in_gap_) return;
+        if (seq < gap_seq_first_ || seq > gap_seq_last_) return;
+        if (m.type != 0) {
+            ++gap_types_[m.type];
+        }
+        std::string sym = m.stock;
+        if (sym.empty() && m.ref != 0) {
+            auto it = ref_to_symbol_.find(m.ref);
+            if (it != ref_to_symbol_.end()) sym = it->second;
+        }
+        if (!sym.empty()) {
+            gap_symbols_.insert(sym);
+        }
+    }
+
+    void handle_out(const kit::Out& out, std::int64_t now_ms, const kit::Packet* pkt, bool from_tick) {
         for (const auto& item : out.apply) {
             const std::uint64_t seq = item.first;
+            pending_seqs_.erase(seq);
             const kit::Bytes& bytes = item.second;
             kit::ItchMsg m;
             if (kit::decode_itch(bytes.data(), bytes.size(), m)) {
+                if ((m.type == 'A' || m.type == 'F') && !m.stock.empty()) {
+                    ref_to_symbol_[m.ref] = m.stock;
+                } else if (m.type == 'U') {
+                    auto it = ref_to_symbol_.find(m.ref);
+                    if (it != ref_to_symbol_.end()) {
+                        ref_to_symbol_[m.new_ref] = it->second;
+                    }
+                }
+                track_gap_msg(seq, m);
                 const std::uint64_t prev_errs = book_.book_errors();
                 book_.apply(m);
                 if (book_.book_errors() > prev_errs) {
@@ -430,24 +477,94 @@ private:
             }
         }
 
+        bool saw_gap_start = false;
+        for (const auto& ev : out.events) {
+            if (ev == "feed_gap") {
+                saw_gap_start = true;
+                in_gap_ = true;
+                gap_start_ms_ = now_ms;
+                gap_seq_first_ = recovery_.next_seq();
+                gap_seq_last_ = (!out.requests.empty())
+                                    ? (out.requests[0].first + out.requests[0].second - 1)
+                                    : reorder_last_;
+                gap_requests_ = 0;
+                gap_types_.clear();
+                gap_symbols_.clear();
+                break;
+            }
+        }
+
         for (const auto& req : out.requests) {
             const kit::Bytes raw = kit::encode_request(
                 session_.empty() ? "KIT0000001" : session_, req.first, req.second);
             ::sendto(req_fd_, raw.data(), raw.size(), 0,
                      reinterpret_cast<const sockaddr*>(&rereq_addr_), sizeof(rereq_addr_));
             ++requests_sent_;
+            if (in_gap_) {
+                ++gap_requests_;
+                const std::uint64_t req_end = req.first + req.second - 1;
+                if (req_end > gap_seq_last_) gap_seq_last_ = req_end;
+            }
         }
 
         for (const auto& ev : out.events) {
             if (ev == "feed_duplicate") {
+                const std::uint64_t sf = pkt ? pkt->seq : recovery_.next_seq();
+                const std::uint64_t cnt = pkt ? pkt->messages.size() : 1;
                 log_event_raw("feed_duplicate",
-                              "\"seq_first\":" + std::to_string(recovery_.next_seq()) + ",\"count\":1");
+                              "\"seq_first\":" + std::to_string(sf) +
+                              ",\"count\":" + std::to_string(cnt));
+            } else if (ev == "feed_reorder_healed") {
+                ++reorders_healed_;
+                log_event_raw("feed_reorder_healed",
+                              "\"seq_first\":" + std::to_string(reorder_first_) +
+                              ",\"seq_last\":" + std::to_string(reorder_last_));
+                pending_seqs_.clear();
+            } else if (ev == "feed_gap" && saw_gap_start) {
+                log_event_raw("feed_gap",
+                              "\"seq_first\":" + std::to_string(gap_seq_first_) +
+                              ",\"seq_last\":" + std::to_string(gap_seq_last_));
+            } else if (ev == "feed_recovered") {
+                const std::int64_t ms = now_ms - gap_start_ms_;
+                std::string types_json = "{";
+                bool first = true;
+                for (const auto& kv : gap_types_) {
+                    if (!first) types_json.push_back(',');
+                    first = false;
+                    types_json += json_escape(std::string(1, kv.first)) + ":" + std::to_string(kv.second);
+                }
+                types_json.push_back('}');
+
+                std::string syms_json = "[";
+                first = true;
+                for (const auto& sym : gap_symbols_) {
+                    if (!first) syms_json.push_back(',');
+                    first = false;
+                    syms_json += json_escape(sym);
+                }
+                syms_json.push_back(']');
+
+                log_event_raw("feed_recovered",
+                              "\"seq_first\":" + std::to_string(gap_seq_first_) +
+                              ",\"seq_last\":" + std::to_string(gap_seq_last_) +
+                              ",\"ms\":" + std::to_string(ms) +
+                              ",\"types\":" + types_json +
+                              ",\"symbols\":" + syms_json);
+                in_gap_ = false;
+                gap_requests_ = 0;
+                pending_seqs_.clear();
             } else if (ev == "feed_broken") {
+                const std::uint64_t sf = in_gap_ ? gap_seq_first_ : recovery_.next_seq();
+                const std::uint64_t sl = in_gap_ ? gap_seq_last_ : recovery_.next_seq();
+                const char* reason = from_tick ? "rerequest_unanswered" : "buffer_limit";
                 log_event_raw("feed_broken",
-                              "\"seq_first\":" + std::to_string(recovery_.next_seq()) +
-                              ",\"seq_last\":" + std::to_string(recovery_.next_seq()) +
-                              ",\"requests\":" + std::to_string(requests_sent_) +
-                              ",\"reason\":\"gap_unrecoverable\"");
+                              "\"seq_first\":" + std::to_string(sf) +
+                              ",\"seq_last\":" + std::to_string(sl) +
+                              ",\"requests\":" + std::to_string(gap_requests_) +
+                              ",\"reason\":" + json_escape(reason));
+                in_gap_ = false;
+                gap_requests_ = 0;
+                pending_seqs_.clear();
             } else {
                 log_event_raw(ev, "\"seq_first\":" + std::to_string(recovery_.next_seq()));
             }
@@ -475,10 +592,10 @@ private:
             ",\"state\":" + json_escape(feed_state_name(recovery_.state())) +
             ",\"session\":" + json_escape(session_.empty() ? "KIT0000001" : session_) +
             ",\"next_seq\":" + std::to_string(recovery_.next_seq()) +
-            ",\"buffered\":0"
+            ",\"buffered\":" + std::to_string(pending_seqs_.size()) +
             ",\"requests_sent\":" + std::to_string(requests_sent_) +
             ",\"duplicate_packets\":" + std::to_string(recovery_.duplicate_packets()) +
-            ",\"reorders_healed\":0"
+            ",\"reorders_healed\":" + std::to_string(reorders_healed_) +
             ",\"unknown_refs\":" + std::to_string(book_.unknown_refs()) +
             ",\"rx_dropped\":" + std::to_string(rx_dropped_) +
             ",\"rcvbuf_effective\":" + std::to_string(rcvbuf_effective_) + "}\n";
@@ -542,9 +659,22 @@ private:
     std::uint64_t last_applied_seq_ = 0;
     std::uint64_t last_snap_seq_ = static_cast<std::uint64_t>(-1);
     std::uint64_t requests_sent_ = 0;
+    std::uint64_t reorders_healed_ = 0;
     std::uint32_t rx_dropped_ = 0;
     std::int64_t last_status_ms_ = 0;
     std::vector<std::string> snap_rows_;
+
+    std::set<std::uint64_t> pending_seqs_;
+    std::unordered_map<std::uint64_t, std::string> ref_to_symbol_;
+    std::uint64_t reorder_first_ = 0;
+    std::uint64_t reorder_last_ = 0;
+    bool in_gap_ = false;
+    std::int64_t gap_start_ms_ = 0;
+    std::uint64_t gap_seq_first_ = 0;
+    std::uint64_t gap_seq_last_ = 0;
+    std::uint64_t gap_requests_ = 0;
+    std::map<char, std::uint64_t> gap_types_;
+    std::set<std::string> gap_symbols_;
 };
 
 } // namespace

@@ -42,6 +42,22 @@
             "stop"
         ]
     ],
+    "feed": {
+        "expect": {
+            "adaptor_exit": 0,
+            "status": {
+                "state": "LIVE",
+                "next_seq": 19,
+                "requests_sent": 0,
+                "rx_dropped": 0,
+                "unknown_refs": 0
+            },
+            "book": [
+                "AAA,10.0200,100,10.0500,150,LIVE,18",
+                "BBB,20.0500,10,20.0800,500,LIVE,18"
+            ]
+        }
+    },
     "expect": {
         "exit_code": 0,
         "orders": {

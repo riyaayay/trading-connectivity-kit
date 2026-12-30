@@ -171,6 +171,22 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_book.cpp")
     add_test(NAME unit_book COMMAND unit_book)
 endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_recovery.cpp")
+    find_package(GTest REQUIRED)
+    add_executable(unit_recovery tests/unit/test_recovery.cpp)
+    target_link_libraries(unit_recovery PRIVATE kit_feed GTest::gtest_main Threads::Threads)
+    kit_configure_cxx17(unit_recovery)
+    add_test(NAME unit_recovery COMMAND unit_recovery)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_recovery_property.cpp")
+    find_package(GTest REQUIRED)
+    add_executable(unit_recovery_property tests/unit/test_recovery_property.cpp)
+    target_link_libraries(unit_recovery_property PRIVATE kit_feed GTest::gtest_main Threads::Threads)
+    kit_configure_cxx17(unit_recovery_property)
+    add_test(NAME unit_recovery_property COMMAND unit_recovery_property)
+endif()
+
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/probes/probe_quickfix.py")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(

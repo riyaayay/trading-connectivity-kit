@@ -1,0 +1,55 @@
+{
+    "name": "F09",
+    "feed": {
+        "faults": [
+            {
+                "id": "f1",
+                "packet": 4,
+                "action": "drop"
+            },
+            {
+                "id": "f2",
+                "packet": 5,
+                "action": "drop"
+            }
+        ],
+        "expect": {
+            "adaptor_exit": 0,
+            "status": {
+                "state": "LIVE",
+                "next_seq": 19,
+                "requests_sent": 2
+            },
+            "book": [
+                "AAA,10.0200,100,10.0500,150,LIVE,18",
+                "BBB,20.0500,10,20.0800,500,LIVE,18"
+            ]
+        }
+    },
+    "expect": {
+        "exit_code": 1,
+        "findings": [
+            {
+                "code": "FEED_GAP",
+                "severity": "warn",
+                "cause": "not_received",
+                "confidence": "unknown",
+                "direction": "FEED->ADAPTOR",
+                "seq_first": 7,
+                "seq_last": 10,
+                "details": {
+                    "types": {
+                        "A": 1,
+                        "E": 1,
+                        "F": 1,
+                        "S": 1
+                    },
+                    "symbols": [
+                        "AAA",
+                        "BBB"
+                    ]
+                }
+            }
+        ]
+    }
+}

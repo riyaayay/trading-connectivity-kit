@@ -1,7 +1,8 @@
-import argparse, json, pathlib, sys, time, signal
+import argparse, json, pathlib, subprocess, sys, time
+
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "tests"))
-from harness import Kit, wait, stop_proc
+from harness import Kit, wait, stop_proc, make_run_dir, ROOT
 
 def matches(want, got):
     if isinstance(want, dict):
@@ -13,8 +14,55 @@ def match_all(want, got):
         return not got
     return any(matches(want[0], g) and match_all(want[1:], got[:i] + got[i + 1:])
                for i, g in enumerate(got))
+    
+def run_feed(d, spec):
+    (d / "feed").mkdir(exist_ok=True)
+    (d / "feed.itch").write_bytes((ROOT / "tests/fixtures/fixture.itch").read_bytes())
+    (d / "feed_faults.json").write_text(json.dumps({"faults": spec.get("faults", [])}))
+    cmd = [sys.executable, str(ROOT / "tools/replay.py"), "--input", str(d / "feed.itch"),
+           "--run-dir", str(d), "--faults", str(d / "feed_faults.json"), "--max-msgs-per-packet", "2"]
+    if spec.get("no_rerequest"):
+        cmd.append("--no-rerequest")
+    rep = subprocess.Popen(cmd)
+    ad = None
+    try:
+        ad = subprocess.Popen([str(ROOT / "build/adaptor"), "--run-dir", str(d)])
+        code = ad.wait(30)
+    finally:
+        stop_proc(ad); stop_proc(rep)
+    exp = spec["expect"]
+    assert code == exp["adaptor_exit"], f"adaptor exit {code}"
+    st = json.loads((d / "feed/status.json").read_text())
+    for key, val in exp["status"].items():
+        assert st.get(key) == val, f"{key}={st.get(key)}, want {val}"
+    rows = (d / "feed/book.csv").read_text().split()[1:]
+    assert rows == exp["book"], f"book {rows}"
+    log = d / "replay.jsonl"
+    fired = {json.loads(x).get("fault_id") for x in log.read_text().splitlines()} if log.exists() else set()
+    missing = {f["id"] for f in spec.get("faults", [])} - fired
+    assert not missing, f"feed faults never fired: {missing}"
 
 def execute(sc):
+    if "steps" in sc:
+        return execute_fix(sc)
+    d = make_run_dir(sc["name"])
+    try:
+        run_feed(d, sc["feed"])
+        r = subprocess.run([sys.executable, str(ROOT / "tools/doctor.py"), "--run-dir", str(d), "--json"],
+                           capture_output=True, text=True, timeout=30)
+        exp, found = sc["expect"], json.loads(r.stdout)["findings"]
+        assert r.returncode == exp["exit_code"], f"exit {r.returncode}, {found}"
+        assert match_all(exp["findings"], found), f"findings: {found}"
+        for want in exp["findings"]:
+            types = want.get("details", {}).get("types")
+            if types:
+                assert any(f.get("details", {}).get("types") == types for f in found), found
+        return exp["exit_code"]
+    except BaseException:
+        print("  run dir:", d)
+        raise
+
+def execute_fix(sc):
     k = Kit(sc["name"], gateway=sc.get("gateway"), faults=sc.get("faults", []))
     snapshot = None
     try:
@@ -38,6 +86,8 @@ def execute(sc):
                 k.gw.wait(10)
             else: raise AssertionError("unknown step " + op)
         snapshot = snapshot or k.status()
+        if "feed" in sc:
+            run_feed(k.dir, sc["feed"])      
         log = k.dir / "faultproxy.jsonl"
         fired = {json.loads(x)["fault_id"] for x in log.read_text().splitlines()} if log.exists() else set()
         missing = {f["id"] for f in sc.get("faults", [])} - fired
