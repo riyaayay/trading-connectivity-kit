@@ -46,6 +46,15 @@ struct Session::Impl {
     bool sent_test_request_ = false;
     std::uint64_t test_req_seq_ = 0;
 
+    // Recovery state (§4.3)
+    std::uint32_t recover_begin_ = 0;
+    std::uint32_t recover_target_ = 0;
+    std::int64_t resend_sent_ms_ = 0;
+    int resend_attempt_ = 0;
+    int resend_retries_used_ = 0;
+    bool pending_logout_ = false;
+    std::int64_t pending_logout_deadline_ms_ = 0;
+
     static void emit_event(Actions& out,
                            const std::string& name,
                            std::map<std::string, std::string> detail) {
@@ -87,14 +96,81 @@ struct Session::Impl {
         out.push_back(std::move(a));
     }
 
+    void clear_recovery() {
+        recover_begin_ = 0;
+        recover_target_ = 0;
+        resend_sent_ms_ = 0;
+        resend_attempt_ = 0;
+        resend_retries_used_ = 0;
+        pending_logout_ = false;
+        pending_logout_deadline_ms_ = 0;
+    }
+
+    void start_resend(Actions& out, std::int64_t now_ms, std::uint32_t begin, std::uint32_t seen) {
+        recover_begin_ = begin;
+        recover_target_ = seen;
+        resend_attempt_ = 1;
+        resend_retries_used_ = 0;
+        resend_sent_ms_ = now_ms;
+        emit_send(out, "2", {
+            {7, std::to_string(begin)},
+            {16, "0"},
+        }, now_ms);
+        emit_event(out, "resend_requested", {
+            {"begin", std::to_string(begin)},
+            {"seen", std::to_string(seen)},
+            {"attempt", std::to_string(resend_attempt_)},
+        });
+        transition(out, State::Recovering, "gap_detected");
+    }
+
+    void on_expected_advance(Actions& out, std::int64_t now_ms) {
+        if (state_ != State::Recovering) return;
+        // Any advance resets the timer and the retry count (§4.3).
+        resend_sent_ms_ = now_ms;
+        resend_retries_used_ = 0;
+        if (next_in_ > recover_target_) {
+            const std::uint32_t b = recover_begin_;
+            const std::uint32_t e = recover_target_;
+            const bool do_logout = pending_logout_;
+            clear_recovery();
+            emit_event(out, "recovery_complete", {
+                {"begin", std::to_string(b)},
+                {"end", std::to_string(e)},
+            });
+            if (do_logout) {
+                emit_send(out, "5", {}, now_ms);
+                emit_disconnect(out, "peer_logout");
+                transition(out, State::Disconnected, "peer_logout");
+            } else {
+                transition(out, State::Active, "recovery_complete");
+            }
+        }
+    }
+
     void halt_with_logout(Actions& out,
                           const std::string& text,
                           const std::string& reason,
                           std::int64_t now_ms) {
+        clear_recovery();
         emit_send(out, "5", {{58, text}}, now_ms);
         emit_event(out, "action_needed", {{"reason", reason}, {"detail", text}});
         emit_disconnect(out, reason);
         transition(out, State::Halted, reason);
+    }
+
+    void emit_resend_action(Actions& out, const Message& msg, std::uint32_t seq) {
+        std::uint32_t begin = 1;
+        std::uint32_t end = 0;
+        parse_u32(msg.get(7), &begin);
+        parse_u32(msg.get(16), &end);
+        Action a;
+        a.kind = Action::Resend;
+        a.name = "2";
+        a.seq = seq;
+        a.begin = begin;
+        a.end = end;
+        out.push_back(std::move(a));
     }
 
     void restore(std::uint32_t next_out, std::uint32_t next_in) {
@@ -105,6 +181,7 @@ struct Session::Impl {
     Actions on_connected(std::int64_t now_ms) {
         Actions out;
         if (state_ == State::Halted) return out;
+        clear_recovery();
         last_recv_ms_ = now_ms;
         last_sent_ms_ = now_ms;
         sent_test_request_ = false;
@@ -120,6 +197,7 @@ struct Session::Impl {
         Actions out;
         last_sent_ms_ = now_ms;
         sent_test_request_ = false;
+        clear_recovery();
         if (state_ == State::Halted || state_ == State::Disconnected) return out;
         const std::string reason = (state_ == State::LogoutSent) ? "logout_complete" : "tcp_closed";
         transition(out, State::Disconnected, reason);
@@ -132,6 +210,7 @@ struct Session::Impl {
             state_ == State::LogoutSent) {
             return out;
         }
+        clear_recovery();
         emit_send(out, "5", {}, now_ms);
         logout_sent_ms_ = now_ms;
         transition(out, State::LogoutSent, "user_logout");
@@ -170,6 +249,7 @@ struct Session::Impl {
 
         // Rule 3: Logout received in LogonSent (any sequence number)
         if (state_ == State::LogonSent && msg_type == "5") {
+            clear_recovery();
             emit_event(out, "logon_refused", {{"text", text}});
             emit_event(out, "action_needed", {{"reason", "logon_refused"}, {"detail", text}});
             emit_disconnect(out, "logon_refused");
@@ -189,6 +269,7 @@ struct Session::Impl {
             std::uint32_t new_seq = 0;
             if (parse_u32(msg.get(36), &new_seq) && new_seq >= next_in_) {
                 next_in_ = new_seq;
+                on_expected_advance(out, now_ms);
             } else {
                 const std::string detail = "NewSeqNo " + msg.get(36) +
                                            " < expected " + std::to_string(next_in_);
@@ -207,21 +288,46 @@ struct Session::Impl {
             return out;
         }
 
-        // Rule 5: Sequence higher than expected (gap handling arrives in M4)
+        // Rule 5: Sequence higher than expected (§4.3)
         if (seq > next_in_) {
-            if (state_ == State::LogoutSent && msg_type == "5") {
-                emit_disconnect(out, "logout_ack");
-                transition(out, State::Disconnected, "logout_ack");
+            if (msg_type == "A" && state_ == State::LogonSent) {
+                // Accept the logon, then send ResendRequest.
+                start_resend(out, now_ms, next_in_, seq);
                 return out;
             }
-            const std::string detail = "expected " + std::to_string(next_in_) +
-                                       " but received " + std::to_string(seq);
-            emit_event(out, "action_needed", {
-                {"reason", "sequence_gap_unsupported"},
-                {"detail", detail},
-            });
-            emit_disconnect(out, "sequence_gap");
-            transition(out, State::Halted, "sequence_gap");
+            if (msg_type == "2") {
+                // Answer peer's ResendRequest FIRST, then send our own (avoid deadlock).
+                emit_resend_action(out, msg, seq);
+                if (state_ != State::Recovering) {
+                    start_resend(out, now_ms, next_in_, seq);
+                } else if (seq > recover_target_) {
+                    recover_target_ = seq;
+                }
+                return out;
+            }
+            if (msg_type == "5") {
+                if (state_ == State::LogoutSent) {
+                    emit_disconnect(out, "logout_ack");
+                    transition(out, State::Disconnected, "logout_ack");
+                    return out;
+                }
+                // Wait up to one resend_timeout_s for the gap to fill, then send Logout reply.
+                pending_logout_ = true;
+                pending_logout_deadline_ms_ =
+                    now_ms + static_cast<std::int64_t>(cfg_.resend_timeout_s) * 1000;
+                if (state_ != State::Recovering) {
+                    start_resend(out, now_ms, next_in_, seq);
+                } else if (seq > recover_target_) {
+                    recover_target_ = seq;
+                }
+                return out;
+            }
+            // Anything else (including a gap fill): send ResendRequest if not Recovering, discard.
+            if (state_ != State::Recovering) {
+                start_resend(out, now_ms, next_in_, seq);
+            } else if (seq > recover_target_) {
+                recover_target_ = seq;
+            }
             return out;
         }
 
@@ -254,6 +360,7 @@ struct Session::Impl {
                 }, now_ms);
                 ++next_in_;
             }
+            on_expected_advance(out, now_ms);
             return out;
         }
 
@@ -282,8 +389,9 @@ struct Session::Impl {
                 emit_disconnect(out, "peer_logout");
                 transition(out, State::Disconnected, "peer_logout");
             }
+            return out;
         } else if (msg_type == "2") {
-            // ResendRequest answering arrives in M4.
+            emit_resend_action(out, msg, seq);
         } else {
             Action deliver;
             deliver.kind = Action::Deliver;
@@ -292,25 +400,56 @@ struct Session::Impl {
             out.push_back(std::move(deliver));
         }
 
+        on_expected_advance(out, now_ms);
         return out;
     }
 
     Actions on_tick(std::int64_t now_ms) {
         Actions out;
         const std::int64_t hbi_ms = static_cast<std::int64_t>(cfg_.heartbtint) * 1000;
-        if (hbi_ms <= 0) return out;
 
         if (state_ == State::LogoutSent) {
-            if (now_ms - logout_sent_ms_ >= hbi_ms * 2) {
+            if (hbi_ms > 0 && now_ms - logout_sent_ms_ >= hbi_ms * 2) {
                 emit_disconnect(out, "logout_timeout");
                 transition(out, State::Disconnected, "logout_timeout");
             }
             return out;
         }
 
-        if (state_ == State::Active || state_ == State::Recovering) {
+        if (state_ == State::Recovering) {
+            if (pending_logout_ && now_ms >= pending_logout_deadline_ms_) {
+                clear_recovery();
+                emit_send(out, "5", {}, now_ms);
+                emit_disconnect(out, "peer_logout");
+                transition(out, State::Disconnected, "peer_logout");
+                return out;
+            }
+            const std::int64_t rto_ms = static_cast<std::int64_t>(cfg_.resend_timeout_s) * 1000;
+            if (rto_ms > 0 && now_ms - resend_sent_ms_ >= rto_ms) {
+                if (resend_retries_used_ < cfg_.resend_retries) {
+                    ++resend_retries_used_;
+                    ++resend_attempt_;
+                    resend_sent_ms_ = now_ms;
+                    emit_send(out, "2", {
+                        {7, std::to_string(next_in_)},
+                        {16, "0"},
+                    }, now_ms);
+                    emit_event(out, "resend_requested", {
+                        {"begin", std::to_string(next_in_)},
+                        {"seen", std::to_string(recover_target_)},
+                        {"attempt", std::to_string(resend_attempt_)},
+                    });
+                    return out;
+                }
+                halt_with_logout(out, "ResendRequest not satisfied", "recovery_failed", now_ms);
+                return out;
+            }
+        }
+
+        if (hbi_ms > 0 && (state_ == State::Active || state_ == State::Recovering)) {
             const std::int64_t silent_ms = now_ms - last_recv_ms_;
             if (silent_ms * 10 >= hbi_ms * 24) {
+                clear_recovery();
                 emit_send(out, "5", {{58, "Heartbeat timeout"}}, now_ms);
                 emit_event(out, "heartbeat_timeout", {
                     {"silent_ms", std::to_string(silent_ms)},

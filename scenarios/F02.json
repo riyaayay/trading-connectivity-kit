@@ -1,0 +1,83 @@
+{
+    "name": "F02",
+    "faults": [
+        {
+            "id": "f1",
+            "direction": "gw_to_exch",
+            "match": {
+                "msg_type": "D",
+                "nth": 1
+            },
+            "action": "drop"
+        }
+    ],
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O1",
+            "FILLED"
+        ],
+        [
+            "wait_order",
+            "O2",
+            "FILLED"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 1,
+        "orders": {
+            "O1": "FILLED",
+            "O2": "FILLED"
+        },
+        "findings": [
+            {
+                "code": "FIX_GAP",
+                "severity": "warn",
+                "cause": "sent_but_not_received",
+                "confidence": "likely",
+                "direction": "GW->EXCH",
+                "seq_first": 2,
+                "seq_last": 3,
+                "orders": [
+                    "O1",
+                    "O2"
+                ]
+            }
+        ],
+        "findings_with_peer_log": [
+            {
+                "code": "FIX_GAP",
+                "severity": "warn",
+                "cause": "sent_but_not_received",
+                "confidence": "confirmed",
+                "direction": "GW->EXCH",
+                "seq_first": 2,
+                "seq_last": 2,
+                "orders": [
+                    "O1"
+                ]
+            }
+        ]
+    }
+}

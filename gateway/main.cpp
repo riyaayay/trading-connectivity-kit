@@ -1,6 +1,7 @@
 #include "fix_codec.hpp"
 #include "journal.hpp"
 #include "orders.hpp"
+#include "resend.hpp"
 #include "session.hpp"
 
 #include <arpa/inet.h>
@@ -397,6 +398,13 @@ public:
             return 3;
         }
 
+        if (const char* crash_env = std::getenv("GW_CRASH_AFTER_JOURNAL")) {
+            int seq_val = 0;
+            if (parse_int(crash_env, &seq_val) && seq_val > 0) {
+                crash_after_seq_ = static_cast<std::uint32_t>(seq_val);
+            }
+        }
+
         const auto& opened = journal_->opened();
         std::uint32_t next_out = 1;
         std::uint32_t next_in = 1;
@@ -423,6 +431,29 @@ public:
                       "\"records\":" + std::to_string(opened.records.size()) +
                       ",\"next_out\":" + std::to_string(session_.next_out()) +
                       ",\"next_in\":" + std::to_string(session_.next_in()));
+
+        if (cfg_.reset_seq) {
+            for (const auto& cid : order_list_) {
+                const kit::Order* ord = orders_.find(cid);
+                if (ord && ord->exec_state == "PENDING_NEW") {
+                    const std::string detail = "PENDING_NEW order across --reset-seq: " + cid;
+                    last_error_ = detail;
+                    log_event_raw("action_needed",
+                                  "\"reason\":\"reset_seq_pending_order\",\"detail\":" + json_escape(detail));
+                }
+            }
+            sent_history_.clear();
+            sent_raw_.clear();
+            seq_to_order_.clear();
+            seq_to_cancel_.clear();
+            session_.restore(1, 1);
+            send_reset_on_logon_ = true;
+            kit::Record reset_rec{kit::Rec::RESET, utc_ns_now(), 1, 1, ""};
+            if (!journal_->append(reset_rec)) {
+                std::cerr << "gateway error: failed to append RESET record\n";
+                return 3;
+            }
+        }
 
         write_status();
         last_status_ms_ = mono_ms_now();
@@ -528,6 +559,14 @@ private:
         if (seq > 0) seq_to_order_[seq] = id;
     }
 
+    void record_sent(std::uint32_t seq, const std::string& type,
+                     const std::string& cl_ord_id, const std::string& orig_id,
+                     std::int64_t sent_ms, const std::string& raw) {
+        if (seq == 0) return;
+        sent_history_.push_back(kit::Sent{seq, type, cl_ord_id, orig_id, sent_ms});
+        sent_raw_[seq] = raw;
+    }
+
     void replay_journal_record(const kit::Record& rec) {
         if (rec.type == kit::Rec::OUT || rec.type == kit::Rec::IN) {
             kit::Decoder dec;
@@ -539,14 +578,17 @@ private:
             parse_u32(msg.get(34), &seq);
 
             if (rec.type == kit::Rec::OUT) {
+                const std::string cid = msg.get(11);
+                const std::string orig = msg.get(41);
+                record_sent(seq, mt, cid, orig,
+                            static_cast<std::int64_t>(rec.utc_ns / 1000000ull),
+                            rec.payload);
                 if (mt == "D") {
                     int qty = 0;
                     parse_int(msg.get(38), &qty);
                     const std::string side_word = (msg.get(54) == "2") ? "SELL" : "BUY";
-                    record_order(msg.get(11), msg.get(55), side_word, qty, msg.get(44), seq);
+                    record_order(cid, msg.get(55), side_word, qty, msg.get(44), seq);
                 } else if (mt == "F") {
-                    const std::string orig = msg.get(41);
-                    const std::string cid = msg.get(11);
                     orders_.request_cancel(orig, cid);
                     if (seq > 0) seq_to_cancel_[seq] = CancelRef{orig, cid};
                 }
@@ -559,6 +601,11 @@ private:
             } else if (rec.payload.rfind("CANCEL_NOT_DELIVERED ", 0) == 0) {
                 orders_.cancel_not_delivered(rec.payload.substr(21));
             }
+        } else if (rec.type == kit::Rec::RESET) {
+            sent_history_.clear();
+            sent_raw_.clear();
+            seq_to_order_.clear();
+            seq_to_cancel_.clear();
         }
     }
 
@@ -817,6 +864,141 @@ private:
         }
     }
 
+    void answer_resend(std::uint32_t begin, std::uint32_t end, std::int64_t) {
+        const std::uint32_t last_sent = sent_history_.empty() ? 0 : sent_history_.back().seq;
+        log_event_raw("resend_received",
+                      "\"begin\":" + std::to_string(begin) +
+                      ",\"end\":" + std::to_string(end) +
+                      ",\"last_sent\":" + std::to_string(last_sent));
+
+        const std::uint64_t now_utc_ns = utc_ns_now();
+        const std::int64_t now_utc_ms = static_cast<std::int64_t>(now_utc_ns / 1000000ull);
+        const kit::Plan plan = kit::plan_resend(sent_history_, orders_, now_utc_ms,
+                                                cfg_.stale_after_s, cfg_.cancel_stale_after_s,
+                                                begin, end);
+
+        auto find_sent_by_order = [&](const std::string& cid, const std::string& type) -> const kit::Sent* {
+            for (const auto& s : sent_history_) {
+                if (s.type == type) {
+                    if (type == "D" && s.cl_ord_id == cid) return &s;
+                    if (type == "F" && s.orig_id == cid) return &s;
+                }
+            }
+            return nullptr;
+        };
+
+        // Write MARK records BEFORE sending gap fills (§4.4).
+        for (const auto& cid : plan.not_delivered) {
+            if (journal_) {
+                kit::Record rec{kit::Rec::MARK, now_utc_ns,
+                                session_.next_out(), session_.next_in(),
+                                "NOT_DELIVERED " + cid};
+                if (!journal_->append(rec)) {
+                    halted_local_ = true;
+                    last_error_ = "journal_write_failed";
+                    log_event_raw("action_needed",
+                                  "\"reason\":\"journal_write_failed\",\"detail\":\"mark append failed\"");
+                    return;
+                }
+            }
+            orders_.mark_not_delivered(cid);
+            const kit::Sent* s = find_sent_by_order(cid, "D");
+            const std::uint32_t sseq = s ? s->seq : 0;
+            const std::int64_t age_ms = s ? (now_utc_ms - s->sent_ms) : 0;
+            log_event_raw("order_not_delivered",
+                          "\"cl_ord_id\":" + json_escape(cid) +
+                          ",\"seq\":" + std::to_string(sseq) +
+                          ",\"age_ms\":" + std::to_string(age_ms) +
+                          ",\"limit_ms\":" + std::to_string(static_cast<std::int64_t>(cfg_.stale_after_s) * 1000));
+        }
+
+        for (const auto& orig_id : plan.cancel_not_delivered) {
+            if (journal_) {
+                kit::Record rec{kit::Rec::MARK, now_utc_ns,
+                                session_.next_out(), session_.next_in(),
+                                "CANCEL_NOT_DELIVERED " + orig_id};
+                if (!journal_->append(rec)) {
+                    halted_local_ = true;
+                    last_error_ = "journal_write_failed";
+                    log_event_raw("action_needed",
+                                  "\"reason\":\"journal_write_failed\",\"detail\":\"mark append failed\"");
+                    return;
+                }
+            }
+            const kit::Sent* s = find_sent_by_order(orig_id, "F");
+            const std::uint32_t sseq = s ? s->seq : 0;
+            const std::int64_t age_ms = s ? (now_utc_ms - s->sent_ms) : 0;
+            orders_.cancel_not_delivered(orig_id);
+            log_event_raw("cancel_not_delivered",
+                          "\"cl_ord_id\":" + json_escape(orig_id) +
+                          ",\"seq\":" + std::to_string(sseq) +
+                          ",\"age_ms\":" + std::to_string(age_ms) +
+                          ",\"limit_ms\":" + std::to_string(static_cast<std::int64_t>(cfg_.cancel_stale_after_s) * 1000));
+        }
+
+        for (const auto& cid : plan.skipped_ack) {
+            const kit::Sent* s = find_sent_by_order(cid, "D");
+            log_event_raw("resend_skipped_acknowledged",
+                          "\"cl_ord_id\":" + json_escape(cid) +
+                          ",\"seq\":" + std::to_string(s ? s->seq : 0));
+        }
+
+        // Send replays and merged GapFills in ascending sequence order (not journaled).
+        std::size_t ri = 0;
+        std::size_t gi = 0;
+        const std::string now_fix = utc_fix_ms();
+        while (ri < plan.replay.size() || gi < plan.gapfill.size()) {
+            const bool pick_replay = (gi >= plan.gapfill.size()) ||
+                                     (ri < plan.replay.size() && plan.replay[ri] < plan.gapfill[gi].first);
+            if (pick_replay) {
+                const std::uint32_t seq = plan.replay[ri++];
+                auto it = sent_raw_.find(seq);
+                if (it != sent_raw_.end()) {
+                    const std::string rtx = kit::retransmit(it->second, now_fix);
+                    if (!rtx.empty()) {
+                        log_wire(rtx);
+                        tcp_outbuf_ += rtx;
+                    }
+                }
+            } else {
+                const auto range = plan.gapfill[gi++];
+                const kit::Fields body = {
+                    {35, "4"},
+                    {49, cfg_.sender},
+                    {56, cfg_.target},
+                    {34, std::to_string(range.first)},
+                    {43, "Y"},
+                    {52, now_fix},
+                    {122, now_fix},
+                    {123, "Y"},
+                    {36, std::to_string(range.second + 1)},
+                };
+                const std::string gf = kit::encode(body);
+                log_wire(gf);
+                tcp_outbuf_ += gf;
+            }
+        }
+
+        std::string replayed_json = "[";
+        for (std::size_t i = 0; i < plan.replay.size(); ++i) {
+            if (i > 0) replayed_json.push_back(',');
+            replayed_json += std::to_string(plan.replay[i]);
+        }
+        replayed_json.push_back(']');
+
+        std::string gapfilled_json = "[";
+        for (std::size_t i = 0; i < plan.gapfill.size(); ++i) {
+            if (i > 0) gapfilled_json.push_back(',');
+            gapfilled_json += "[" + std::to_string(plan.gapfill[i].first) + "," +
+                              std::to_string(plan.gapfill[i].second) + "]";
+        }
+        gapfilled_json.push_back(']');
+
+        log_event_raw("resend_answered",
+                      "\"replayed\":" + replayed_json +
+                      ",\"gapfilled\":" + gapfilled_json);
+    }
+
     bool apply_actions(const kit::Actions& actions, std::int64_t now_ms,
                        bool* journal_failed = nullptr) {
         if (journal_failed) *journal_failed = false;
@@ -834,10 +1016,15 @@ private:
                     for (const auto& kv : a.body) {
                         body.emplace_back(kv.first, kv.second);
                     }
+                    if (send_reset_on_logon_ && a.name == "A" && a.seq == 1) {
+                        body.emplace_back(141, "Y");
+                        send_reset_on_logon_ = false;
+                    }
                     const std::string raw = kit::encode(body);
+                    const std::uint64_t now_utc_ns = utc_ns_now();
                     // Outbound order of work (§4.7): append to journal FIRST, then send.
                     if (journal_) {
-                        kit::Record rec{kit::Rec::OUT, utc_ns_now(),
+                        kit::Record rec{kit::Rec::OUT, now_utc_ns,
                                         a.seq + 1, session_.next_in(), raw};
                         if (!journal_->append(rec)) {
                             if (journal_failed) *journal_failed = true;
@@ -850,6 +1037,17 @@ private:
                             break;
                         }
                     }
+                    if (crash_after_seq_ > 0 && a.seq == crash_after_seq_) {
+                        std::raise(SIGKILL);
+                    }
+                    std::string cid, orig;
+                    auto cit = a.body.find(11);
+                    if (cit != a.body.end()) cid = cit->second;
+                    auto oit = a.body.find(41);
+                    if (oit != a.body.end()) orig = oit->second;
+                    record_sent(a.seq, a.name, cid, orig,
+                                static_cast<std::int64_t>(now_utc_ns / 1000000ull),
+                                raw);
                     log_wire(raw);
                     tcp_outbuf_ += raw;
                     break;
@@ -879,8 +1077,15 @@ private:
                     want_disconnect = true;
                     break;
                 }
+                case kit::Action::Resend: {
+                    answer_resend(a.begin, a.end, now_ms);
+                    if (halted_local_) {
+                        want_disconnect = true;
+                        status_dirty = true;
+                    }
+                    break;
+                }
                 case kit::Action::Deliver:
-                case kit::Action::Resend:
                     break;
             }
         }
@@ -1162,10 +1367,14 @@ private:
     std::vector<std::string> order_list_;
     std::unordered_map<std::uint32_t, std::string> seq_to_order_;
     std::unordered_map<std::uint32_t, CancelRef> seq_to_cancel_;
+    std::vector<kit::Sent> sent_history_;
+    std::unordered_map<std::uint32_t, std::string> sent_raw_;
     std::uint64_t cl_ord_seq_ = 0;
 
     bool manual_logout_ = false;
     bool halted_local_ = false;
+    bool send_reset_on_logon_ = false;
+    std::uint32_t crash_after_seq_ = 0;
     bool stopping_ = false;
     std::int64_t stop_deadline_ms_ = 0;
     std::int64_t backoff_ms_ = 1000;

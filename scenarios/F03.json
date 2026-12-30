@@ -1,0 +1,106 @@
+{
+    "name": "F03",
+    "gateway": {
+        "stale_after_s": 2
+    },
+    "faults": [
+        {
+            "id": "f1",
+            "direction": "gw_to_exch",
+            "match": {
+                "msg_type": "D",
+                "nth": 1
+            },
+            "action": "drop"
+        }
+    ],
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "sleep_s",
+            3
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_event",
+            "order_not_delivered"
+        ],
+        [
+            "wait_order",
+            "O2",
+            "FILLED"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 2,
+        "orders": {
+            "O1": "NOT_DELIVERED",
+            "O2": "FILLED"
+        },
+        "findings": [
+            {
+                "code": "ORDER_NOT_DELIVERED",
+                "severity": "action",
+                "cause": "not_resent_stale",
+                "confidence": "confirmed",
+                "direction": "GW->EXCH",
+                "seq_first": 2,
+                "seq_last": 2,
+                "orders": [
+                    "O1"
+                ]
+            },
+            {
+                "code": "FIX_GAP",
+                "severity": "warn",
+                "cause": "sent_but_not_received",
+                "confidence": "likely",
+                "direction": "GW->EXCH",
+                "seq_first": 2,
+                "seq_last": 3,
+                "orders": [
+                    "O1",
+                    "O2"
+                ]
+            }
+        ],
+        "findings_with_peer_log": [
+            {
+                "code": "ORDER_NOT_DELIVERED",
+                "severity": "action",
+                "orders": [
+                    "O1"
+                ]
+            },
+            {
+                "code": "FIX_GAP",
+                "cause": "sent_but_not_received",
+                "confidence": "confirmed",
+                "seq_first": 2,
+                "seq_last": 2,
+                "orders": [
+                    "O1"
+                ]
+            }
+        ]
+    }
+}

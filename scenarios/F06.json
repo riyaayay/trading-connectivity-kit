@@ -1,0 +1,76 @@
+{
+    "name": "F06",
+    "gateway": {
+        "heartbtint": 2
+    },
+    "faults": [
+        {
+            "id": "f1",
+            "direction": "exch_to_gw",
+            "match": {
+                "seq": 2
+            },
+            "action": "blackhole"
+        }
+    ],
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "wait_event",
+            "heartbeat_timeout"
+        ],
+        [
+            "wait_event",
+            "recovery_complete"
+        ],
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 1,
+        "orders": {},
+        "gateway_state": "Active",
+        "findings": [
+            {
+                "code": "HEARTBEAT_TIMEOUT",
+                "severity": "warn",
+                "cause": "no_inbound_traffic",
+                "confidence": "unknown",
+                "direction": "EXCH->GW"
+            },
+            {
+                "code": "FIX_GAP",
+                "severity": "warn",
+                "cause": "not_received",
+                "confidence": "unknown",
+                "direction": "EXCH->GW",
+                "seq_first": 2,
+                "orders": [],
+                "details": {
+                    "app_messages": 0
+                }
+            }
+        ],
+        "findings_with_peer_log": [
+            {
+                "code": "HEARTBEAT_TIMEOUT",
+                "cause": "sent_by_peer_not_received",
+                "confidence": "confirmed"
+            },
+            {
+                "code": "FIX_GAP",
+                "cause": "sent_but_not_received",
+                "confidence": "confirmed",
+                "seq_first": 2
+            }
+        ]
+    }
+}

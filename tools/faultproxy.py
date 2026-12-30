@@ -194,6 +194,7 @@ class FaultProxy:
             "outbuf": bytearray(),
             "delayed": collections.deque(),
             "delay_until": 0.0,
+            "blackhole": False,
             "eof": False,
             "close_after_flush": False,
         }
@@ -205,6 +206,7 @@ class FaultProxy:
             "outbuf": bytearray(),
             "delayed": collections.deque(),
             "delay_until": 0.0,
+            "blackhole": False,
             "eof": False,
             "close_after_flush": False,
         }
@@ -216,6 +218,10 @@ class FaultProxy:
     def process_frame(self, info, peer_info, raw: bytes, meta):
         now = time.monotonic()
         direction = info["direction"]
+
+        # Blackhole discards everything subsequent in this direction on this connection.
+        if info["blackhole"]:
+            return
 
         # If a delay is active on peer_info, hold subsequent messages behind it in order.
         if peer_info["delayed"] and now < peer_info["delay_until"]:
@@ -232,14 +238,9 @@ class FaultProxy:
                 nth = fault.get("match", {}).get("nth")
                 if nth is not None and fault["_seen"] < int(nth):
                     continue
-                if nth is not None and fault["_seen"] > int(nth) and int(fault.get("times", 1)) == 1:
-                    continue
                 action = fault.get("action")
-                if action == "delay_ms":
-                    ms = float(fault.get("ms", 0))
+                if action in ("drop", "corrupt_checksum", "delay_ms", "blackhole"):
                     fault["_remaining"] -= 1
-                    peer_info["delay_until"] = now + ms / 1000.0
-                    peer_info["delayed"].append(raw)
                     self.log_record({
                         "ts": utc_iso_us(),
                         "mono_ns": time.monotonic_ns(),
@@ -250,7 +251,23 @@ class FaultProxy:
                         "seq": meta["seq"],
                         "len": meta["len"],
                     })
-                    return
+                    if action == "drop":
+                        return
+                    if action == "blackhole":
+                        info["blackhole"] = True
+                        return
+                    if action == "corrupt_checksum":
+                        if len(raw) >= 7 and raw[-7:-4] == b"10=" and raw[-1:] == SOH:
+                            old_csum = int(raw[-4:-1])
+                            new_csum = (old_csum + 1) % 256
+                            raw = raw[:-4] + f"{new_csum:03d}".encode("ascii") + SOH
+                        peer_info["outbuf"].extend(raw)
+                        return
+                    if action == "delay_ms":
+                        ms = float(fault.get("ms", 0))
+                        peer_info["delay_until"] = now + ms / 1000.0
+                        peer_info["delayed"].append(raw)
+                        return
 
         peer_info["outbuf"].extend(raw)
 

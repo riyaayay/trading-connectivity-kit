@@ -72,7 +72,7 @@ class Kit:
         cmd = [str(ROOT / "build/gateway"), "--config", str(ROOT / "config/gateway.conf"),
                "--run-dir", str(self.dir)]
         for k, v in self.opts.items():
-            cmd += ["--" + k.replace("_s", "").replace("_", "-") if k.endswith("_s")
+            cmd += ["--" + k[:-2].replace("_", "-") if k.endswith("_s")
                     else "--" + k.replace("_", "-"), str(v)]
         self.gw = subprocess.Popen(cmd + list(extra), env={**os.environ, **(env or {})},
                                    stderr=open(self.dir / "gw.err", "a"))

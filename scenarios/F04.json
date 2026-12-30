@@ -1,0 +1,75 @@
+{
+    "name": "F04",
+    "faults": [
+        {
+            "id": "f1",
+            "direction": "exch_to_gw",
+            "match": {
+                "msg_type": "8",
+                "nth": 1
+            },
+            "action": "corrupt_checksum"
+        }
+    ],
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O1",
+            "FILLED"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 1,
+        "orders": {
+            "O1": "FILLED"
+        },
+        "findings": [
+            {
+                "code": "GARBLED",
+                "severity": "warn",
+                "cause": "checksum_mismatch",
+                "confidence": "confirmed",
+                "direction": "EXCH->GW"
+            },
+            {
+                "code": "FIX_GAP",
+                "severity": "warn",
+                "cause": "follows_garbled_message",
+                "confidence": "likely",
+                "direction": "EXCH->GW",
+                "seq_first": 2,
+                "seq_last": 2,
+                "orders": [
+                    "O1"
+                ]
+            }
+        ],
+        "findings_with_peer_log": [
+            {
+                "code": "GARBLED",
+                "cause": "checksum_mismatch"
+            },
+            {
+                "code": "FIX_GAP",
+                "cause": "garbled_in_transit",
+                "confidence": "confirmed",
+                "seq_first": 2,
+                "seq_last": 2
+            }
+        ]
+    }
+}

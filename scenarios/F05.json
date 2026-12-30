@@ -1,0 +1,55 @@
+{
+    "name": "F05",
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O1",
+            "FILLED"
+        ],
+        [
+            "kill"
+        ],
+        [
+            "delete",
+            "journal.bin"
+        ],
+        [
+            "start"
+        ],
+        [
+            "wait_state",
+            "Halted"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 2,
+        "orders": {},
+        "gateway_state": "Halted",
+        "findings": [
+            {
+                "code": "SEQ_TOO_LOW",
+                "severity": "action",
+                "cause": "local_journal_lost",
+                "confidence": "likely",
+                "direction": "GW->EXCH",
+                "details": {
+                    "text": "MsgSeqNum too low, expecting 3 but received 1"
+                }
+            }
+        ]
+    }
+}
