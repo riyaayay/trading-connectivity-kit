@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.16)
 project(trading_connectivity_kit LANGUAGES CXX)
 
+option(KIT_SANITIZE "Enable AddressSanitizer and UndefinedBehaviorSanitizer on C++17 targets" OFF)
+
 enable_testing()
 
 find_package(Threads REQUIRED)
@@ -13,6 +15,31 @@ set_target_properties(sim_exchange PROPERTIES
     CXX_EXTENSIONS OFF
 )
 target_link_libraries(sim_exchange PRIVATE "${QUICKFIX_LIBRARY}" Threads::Threads)
+
+function(kit_configure_cxx17 target)
+    set_target_properties(${target} PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(${target} PRIVATE -Wall -Wextra)
+    if(KIT_SANITIZE)
+        target_compile_options(${target} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+        target_link_options(${target} PRIVATE -fsanitize=address,undefined)
+    endif()
+endfunction()
+
+add_library(fix_codec STATIC gateway/fix_codec.cpp)
+target_include_directories(fix_codec PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/gateway")
+kit_configure_cxx17(fix_codec)
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_codec.cpp")
+    find_package(GTest REQUIRED)
+    add_executable(unit_codec tests/unit/test_codec.cpp)
+    target_link_libraries(unit_codec PRIVATE fix_codec GTest::gtest_main Threads::Threads)
+    kit_configure_cxx17(unit_codec)
+    add_test(NAME unit_codec COMMAND unit_codec)
+endif()
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/probes/probe_quickfix.py")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
