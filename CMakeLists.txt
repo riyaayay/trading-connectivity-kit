@@ -187,6 +187,18 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_recovery_property.cpp")
     add_test(NAME unit_recovery_property COMMAND unit_recovery_property)
 endif()
 
+if(EXISTS "${CMAKE_SOURCE_DIR}/bench/bench_fix.cpp")
+    add_executable(bench_fix bench/bench_fix.cpp)
+    target_link_libraries(bench_fix PRIVATE fix_codec)
+    kit_configure_cxx17(bench_fix)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/bench/bench_feed.cpp")
+    add_executable(bench_feed bench/bench_feed.cpp)
+    target_link_libraries(bench_feed PRIVATE kit_feed)
+    kit_configure_cxx17(bench_feed)
+endif()
+
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/probes/probe_quickfix.py")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(

@@ -228,6 +228,7 @@ class FaultProxy:
             peer_info["delayed"].append(raw)
             return
 
+        matched_fault = None
         if meta is not None:
             for fault in self.faults:
                 if fault["_remaining"] <= 0:
@@ -238,36 +239,40 @@ class FaultProxy:
                 nth = fault.get("match", {}).get("nth")
                 if nth is not None and fault["_seen"] < int(nth):
                     continue
-                action = fault.get("action")
-                if action in ("drop", "corrupt_checksum", "delay_ms", "blackhole"):
-                    fault["_remaining"] -= 1
-                    self.log_record({
-                        "ts": utc_iso_us(),
-                        "mono_ns": time.monotonic_ns(),
-                        "fault_id": fault.get("id", ""),
-                        "action": action,
-                        "direction": direction,
-                        "msg_type": meta["msg_type"],
-                        "seq": meta["seq"],
-                        "len": meta["len"],
-                    })
-                    if action == "drop":
-                        return
-                    if action == "blackhole":
-                        info["blackhole"] = True
-                        return
-                    if action == "corrupt_checksum":
-                        if len(raw) >= 7 and raw[-7:-4] == b"10=" and raw[-1:] == SOH:
-                            old_csum = int(raw[-4:-1])
-                            new_csum = (old_csum + 1) % 256
-                            raw = raw[:-4] + f"{new_csum:03d}".encode("ascii") + SOH
-                        peer_info["outbuf"].extend(raw)
-                        return
-                    if action == "delay_ms":
-                        ms = float(fault.get("ms", 0))
-                        peer_info["delay_until"] = now + ms / 1000.0
-                        peer_info["delayed"].append(raw)
-                        return
+                if matched_fault is None and fault.get("action") in ("drop", "corrupt_checksum", "delay_ms", "blackhole"):
+                    matched_fault = fault
+
+        if matched_fault is not None:
+            fault = matched_fault
+            action = fault.get("action")
+            fault["_remaining"] -= 1
+            self.log_record({
+                "ts": utc_iso_us(),
+                "mono_ns": time.monotonic_ns(),
+                "fault_id": fault.get("id", ""),
+                "action": action,
+                "direction": direction,
+                "msg_type": meta["msg_type"],
+                "seq": meta["seq"],
+                "len": meta["len"],
+            })
+            if action == "drop":
+                return
+            if action == "blackhole":
+                info["blackhole"] = True
+                return
+            if action == "corrupt_checksum":
+                if len(raw) >= 7 and raw[-7:-4] == b"10=" and raw[-1:] == SOH:
+                    old_csum = int(raw[-4:-1])
+                    new_csum = (old_csum + 1) % 256
+                    raw = raw[:-4] + f"{new_csum:03d}".encode("ascii") + SOH
+                peer_info["outbuf"].extend(raw)
+                return
+            if action == "delay_ms":
+                ms = float(fault.get("ms", 0))
+                peer_info["delay_until"] = now + ms / 1000.0
+                peer_info["delayed"].append(raw)
+                return
 
         peer_info["outbuf"].extend(raw)
 

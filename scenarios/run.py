@@ -1,4 +1,4 @@
-import argparse, json, pathlib, subprocess, sys, time
+import argparse, json, pathlib, signal, subprocess, sys, time
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "tests"))
