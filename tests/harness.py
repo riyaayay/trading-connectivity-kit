@@ -107,7 +107,7 @@ class Kit:
         return out
 
     def peer_log(self):
-        return next((self.dir / "exch/log").glob("*.messages.current.log"), None)
+        return next((self.dir / "exch/log").glob("FIX.*.messages.current.log"), None)
 
     def wait_state(self, s, t=10):
         wait(lambda: self.status().get("state") == s, t, "state " + s)
