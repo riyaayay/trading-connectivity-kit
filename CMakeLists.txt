@@ -25,6 +25,27 @@ if(KIT_FUZZ)
         target_compile_options(fuzz_fix PRIVATE -Wall -Wextra -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
         target_link_options(fuzz_fix PRIVATE -fsanitize=fuzzer,address,undefined)
     endif()
+
+    add_library(kit_feed_fuzz STATIC feed/mold.cpp feed/itch.cpp feed/book.cpp feed/recovery.cpp)
+    target_include_directories(kit_feed_fuzz PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/feed")
+    set_target_properties(kit_feed_fuzz PROPERTIES
+        CXX_STANDARD 17
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+    )
+    target_compile_options(kit_feed_fuzz PRIVATE -Wall -Wextra -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+
+    if(EXISTS "${CMAKE_SOURCE_DIR}/tests/fuzz/fuzz_mold.cpp")
+        add_executable(fuzz_mold tests/fuzz/fuzz_mold.cpp)
+        set_target_properties(fuzz_mold PROPERTIES
+            CXX_STANDARD 17
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+        )
+        target_link_libraries(fuzz_mold PRIVATE kit_feed_fuzz)
+        target_compile_options(fuzz_mold PRIVATE -Wall -Wextra -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+        target_link_options(fuzz_mold PRIVATE -fsanitize=fuzzer,address,undefined)
+    endif()
     return()
 endif()
 
@@ -78,6 +99,14 @@ add_executable(gateway gateway/main.cpp)
 target_link_libraries(gateway PRIVATE session resend orders journal fix_codec Threads::Threads)
 kit_configure_cxx17(gateway)
 
+add_library(kit_feed STATIC feed/mold.cpp feed/itch.cpp feed/book.cpp feed/recovery.cpp)
+target_include_directories(kit_feed PUBLIC "${CMAKE_SOURCE_DIR}" "${CMAKE_SOURCE_DIR}/feed")
+kit_configure_cxx17(kit_feed)
+
+add_executable(adaptor feed/main.cpp)
+target_link_libraries(adaptor PRIVATE kit_feed Threads::Threads)
+kit_configure_cxx17(adaptor)
+
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_codec.cpp")
     find_package(GTest REQUIRED)
     add_executable(unit_codec tests/unit/test_codec.cpp)
@@ -124,6 +153,22 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_resend_plan.cpp")
     target_link_libraries(unit_resend_plan PRIVATE resend orders GTest::gtest_main Threads::Threads)
     kit_configure_cxx17(unit_resend_plan)
     add_test(NAME unit_resend_plan COMMAND unit_resend_plan)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_itch.cpp")
+    find_package(GTest REQUIRED)
+    add_executable(unit_itch tests/unit/test_itch.cpp)
+    target_link_libraries(unit_itch PRIVATE kit_feed GTest::gtest_main Threads::Threads)
+    kit_configure_cxx17(unit_itch)
+    add_test(NAME unit_itch COMMAND unit_itch)
+endif()
+
+if(EXISTS "${CMAKE_SOURCE_DIR}/tests/unit/test_book.cpp")
+    find_package(GTest REQUIRED)
+    add_executable(unit_book tests/unit/test_book.cpp)
+    target_link_libraries(unit_book PRIVATE kit_feed GTest::gtest_main Threads::Threads)
+    kit_configure_cxx17(unit_book)
+    add_test(NAME unit_book COMMAND unit_book)
 endif()
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/tests/probes/probe_quickfix.py")
