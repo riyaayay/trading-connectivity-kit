@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""TCP FIX fault-injection proxy (M2: pass-through with frame parsing and log)."""
+"""TCP FIX fault-injection proxy (M3: pass-through + delay_ms + times)."""
 import argparse
+import collections
 import datetime
 import json
 import os
@@ -43,7 +44,6 @@ def extract_frames(buf: bytearray):
         if not buf.startswith(SYNC):
             idx = buf.find(SYNC)
             if idx == -1:
-                # Keep trailing partial prefix of "8=FIX" if present.
                 keep = 0
                 for k in range(min(len(SYNC) - 1, len(buf)), 0, -1):
                     if buf.endswith(SYNC[:k]):
@@ -84,8 +84,7 @@ def extract_frames(buf: bytearray):
             break
         raw = bytes(buf[:frame_len])
         del buf[:frame_len]
-        meta = parse_meta(raw)
-        out.append((raw, meta))
+        out.append((raw, parse_meta(raw)))
     return out
 
 
@@ -108,11 +107,29 @@ def parse_meta(raw: bytes) -> dict:
     }
 
 
+def fault_matches(fault: dict, direction: str, meta: dict) -> bool:
+    if fault.get("direction") != direction:
+        return False
+    m = fault.get("match", {})
+    if "msg_type" in m and meta["msg_type"] != m["msg_type"]:
+        return False
+    if "seq" in m and meta["seq"] != int(m["seq"]):
+        return False
+    if "poss_dup" in m and bool(meta["poss_dup"]) != bool(m["poss_dup"]):
+        return False
+    return True
+
+
 class FaultProxy:
     def __init__(self, listen_addr, upstream_addr, faults, log_path):
         self.listen_addr = listen_addr
         self.upstream_addr = upstream_addr
-        self.faults = faults
+        self.faults = []
+        for f in faults:
+            fc = dict(f)
+            fc["_remaining"] = int(f.get("times", 1))
+            fc["_seen"] = 0
+            self.faults.append(fc)
         self.log_path = log_path
         self.sel = selectors.DefaultSelector()
         self.stopping = False
@@ -143,11 +160,10 @@ class FaultProxy:
     def handle_peer_eof(self, info, peer_info):
         sock = info["sock"]
         info["eof"] = True
-        if not peer_info["outbuf"]:
+        if not peer_info["outbuf"] and not peer_info["delayed"]:
             self.close_conn(sock)
             return
         peer_info["close_after_flush"] = True
-        # Stop reading from the EOF side while flushing remaining bytes to peer.
         self._update_interest(info)
         self._update_interest(peer_info)
 
@@ -176,6 +192,8 @@ class FaultProxy:
             "direction": "gw_to_exch",
             "inbuf": bytearray(),
             "outbuf": bytearray(),
+            "delayed": collections.deque(),
+            "delay_until": 0.0,
             "eof": False,
             "close_after_flush": False,
         }
@@ -185,6 +203,8 @@ class FaultProxy:
             "direction": "exch_to_gw",
             "inbuf": bytearray(),
             "outbuf": bytearray(),
+            "delayed": collections.deque(),
+            "delay_until": 0.0,
             "eof": False,
             "close_after_flush": False,
         }
@@ -192,6 +212,63 @@ class FaultProxy:
         self.pairs[upstream.fileno()] = u_info
         self.sel.register(client, selectors.EVENT_READ, data=("conn", c_info))
         self.sel.register(upstream, selectors.EVENT_READ, data=("conn", u_info))
+
+    def process_frame(self, info, peer_info, raw: bytes, meta):
+        now = time.monotonic()
+        direction = info["direction"]
+
+        # If a delay is active on peer_info, hold subsequent messages behind it in order.
+        if peer_info["delayed"] and now < peer_info["delay_until"]:
+            peer_info["delayed"].append(raw)
+            return
+
+        if meta is not None:
+            for fault in self.faults:
+                if fault["_remaining"] <= 0:
+                    continue
+                if not fault_matches(fault, direction, meta):
+                    continue
+                fault["_seen"] += 1
+                nth = fault.get("match", {}).get("nth")
+                if nth is not None and fault["_seen"] < int(nth):
+                    continue
+                if nth is not None and fault["_seen"] > int(nth) and int(fault.get("times", 1)) == 1:
+                    continue
+                action = fault.get("action")
+                if action == "delay_ms":
+                    ms = float(fault.get("ms", 0))
+                    fault["_remaining"] -= 1
+                    peer_info["delay_until"] = now + ms / 1000.0
+                    peer_info["delayed"].append(raw)
+                    self.log_record({
+                        "ts": utc_iso_us(),
+                        "mono_ns": time.monotonic_ns(),
+                        "fault_id": fault.get("id", ""),
+                        "action": action,
+                        "direction": direction,
+                        "msg_type": meta["msg_type"],
+                        "seq": meta["seq"],
+                        "len": meta["len"],
+                    })
+                    return
+
+        peer_info["outbuf"].extend(raw)
+
+    def flush_delayed(self):
+        now = time.monotonic()
+        min_wait = 0.05
+        for info in list(self.pairs.values()):
+            if not info["delayed"]:
+                continue
+            rem = info["delay_until"] - now
+            if rem <= 0:
+                while info["delayed"]:
+                    info["outbuf"].extend(info["delayed"].popleft())
+                info["delay_until"] = 0.0
+                self._update_interest(info)
+            elif rem < min_wait:
+                min_wait = rem
+        return min_wait
 
     def handle_io(self, info, mask):
         sock = info["sock"]
@@ -214,9 +291,8 @@ class FaultProxy:
                 return
             if data:
                 info["inbuf"].extend(data)
-                for raw, _meta in extract_frames(info["inbuf"]):
-                    # M2: pass-through mode (fault actions arrive in M3/M4).
-                    peer_info["outbuf"].extend(raw)
+                for raw, meta in extract_frames(info["inbuf"]):
+                    self.process_frame(info, peer_info, raw, meta)
                 self._update_interest(peer_info)
 
         if mask & selectors.EVENT_WRITE and info["outbuf"]:
@@ -229,7 +305,7 @@ class FaultProxy:
                 return
             if sent > 0:
                 del info["outbuf"][:sent]
-            if not info["outbuf"] and info["close_after_flush"]:
+            if not info["outbuf"] and not info["delayed"] and info["close_after_flush"]:
                 self.close_conn(sock)
                 return
             self._update_interest(info)
@@ -270,7 +346,8 @@ class FaultProxy:
 
         try:
             while not self.stopping:
-                events = self.sel.select(timeout=0.1)
+                timeout = self.flush_delayed()
+                events = self.sel.select(timeout=timeout)
                 for key, mask in events:
                     kind, payload = key.data
                     if kind == "accept":
@@ -278,6 +355,7 @@ class FaultProxy:
                     else:
                         if key.fd in self.pairs:
                             self.handle_io(payload, mask)
+                self.flush_delayed()
             return 0
         finally:
             for info in list(self.pairs.values()):

@@ -1,0 +1,45 @@
+{
+    "name": "F08",
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "BAD",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O1",
+            "REJECTED"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 1,
+        "orders": {
+            "O1": "REJECTED"
+        },
+        "findings": [
+            {
+                "code": "REJECT",
+                "severity": "warn",
+                "cause": "rejected_by_exchange",
+                "confidence": "confirmed",
+                "direction": "EXCH->GW",
+                "orders": [
+                    "O1"
+                ],
+                "details": {
+                    "text": "unknown symbol"
+                }
+            }
+        ]
+    }
+}

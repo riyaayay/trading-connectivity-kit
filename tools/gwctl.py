@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Control CLI for the FIX gateway unix socket (M2: status, logout, logon, stop)."""
+"""Control CLI for the FIX gateway unix socket."""
 import argparse
 import json
 import os
@@ -47,13 +47,27 @@ def main(argv=None) -> int:
     parser = Exit3Parser(description="Control the FIX gateway over its unix socket.")
     parser.add_argument("--run-dir", required=True, help="Run directory containing gw/gw.sock")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    p_new = sub.add_parser("new")
+    p_new.add_argument("symbol")
+    p_new.add_argument("side", choices=["BUY", "SELL"])
+    p_new.add_argument("qty")
+    p_new.add_argument("price")
+    p_cancel = sub.add_parser("cancel")
+    p_cancel.add_argument("clordid")
     sub.add_parser("status")
     sub.add_parser("logout")
     sub.add_parser("logon")
     sub.add_parser("stop")
 
     args = parser.parse_args(argv)
-    reply = send_command(args.run_dir, args.cmd.upper())
+    if args.cmd == "new":
+        line = f"NEW {args.symbol} {args.side} {args.qty} {args.price}"
+    elif args.cmd == "cancel":
+        line = f"CANCEL {args.clordid}"
+    else:
+        line = args.cmd.upper()
+
+    reply = send_command(args.run_dir, line)
     print(json.dumps(reply))
 
     if args.cmd == "status":

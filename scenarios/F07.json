@@ -1,0 +1,64 @@
+{
+    "name": "F07",
+    "faults": [
+        {
+            "id": "f1",
+            "direction": "exch_to_gw",
+            "match": {
+                "msg_type": "8",
+                "nth": 1
+            },
+            "action": "delay_ms",
+            "ms": 500
+        }
+    ],
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O1",
+            "FILLED"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 1,
+        "orders": {
+            "O1": "FILLED"
+        },
+        "findings": [
+            {
+                "code": "SLOW_RESPONSE",
+                "severity": "warn",
+                "cause": "response_over_threshold",
+                "confidence": "unknown",
+                "direction": "EXCH->GW",
+                "orders": [
+                    "O1"
+                ]
+            }
+        ],
+        "findings_with_peer_log": [
+            {
+                "code": "SLOW_RESPONSE",
+                "cause": "delayed_in_transit",
+                "confidence": "confirmed",
+                "orders": [
+                    "O1"
+                ]
+            }
+        ]
+    }
+}

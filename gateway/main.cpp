@@ -1,4 +1,6 @@
 #include "fix_codec.hpp"
+#include "journal.hpp"
+#include "orders.hpp"
 #include "session.hpp"
 
 #include <arpa/inet.h>
@@ -20,12 +22,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <exception>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -55,6 +59,26 @@ std::int64_t mono_ns_now() {
 
 std::int64_t mono_ms_now() {
     return mono_ns_now() / 1000000;
+}
+
+std::uint64_t utc_ns_now() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ull +
+           static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+std::string utc_start_stamp() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    std::tm utc_tm{};
+    gmtime_r(&ts.tv_sec, &utc_tm);
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "%04d%02d%02dT%02d%02d%02d%03ld",
+                  utc_tm.tm_year + 1900, utc_tm.tm_mon + 1, utc_tm.tm_mday,
+                  utc_tm.tm_hour, utc_tm.tm_min, utc_tm.tm_sec,
+                  ts.tv_nsec / 1000000);
+    return std::string(buf);
 }
 
 std::string utc_iso_us() {
@@ -170,6 +194,44 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a);
 }
 
+bool parse_int(const std::string& s, int* out) {
+    if (s.empty()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
+    *out = static_cast<int>(v);
+    return true;
+}
+
+bool parse_u32(const std::string& s, std::uint32_t* out) {
+    if (s.empty() || s.size() > 10) return false;
+    std::uint64_t val = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        val = val * 10 + static_cast<std::uint64_t>(c - '0');
+        if (val > 0xFFFFFFFFull) return false;
+    }
+    *out = static_cast<std::uint32_t>(val);
+    return true;
+}
+
+bool valid_price_str(const std::string& s) {
+    if (s.empty()) return false;
+    std::size_t dot = std::string::npos;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '.') {
+            if (dot != std::string::npos) return false;
+            dot = i;
+        } else if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    if (dot == 0 || dot + 1 == s.size()) return false;
+    if (dot != std::string::npos && (s.size() - dot - 1) > 4) return false;
+    return true;
+}
+
 struct GatewayConfig {
     std::string config_path = "config/gateway.conf";
     std::string run_dir;
@@ -184,15 +246,6 @@ struct GatewayConfig {
     int resend_retries = 2;
     bool reset_seq = false;
 };
-
-bool parse_int(const std::string& s, int* out) {
-    char* end = nullptr;
-    errno = 0;
-    const long v = std::strtol(s.c_str(), &end, 10);
-    if (errno != 0 || end == s.c_str() || *end != '\0') return false;
-    *out = static_cast<int>(v);
-    return true;
-}
 
 bool load_config_file(const std::string& path, GatewayConfig& cfg) {
     std::ifstream in(path);
@@ -220,7 +273,6 @@ bool load_config_file(const std::string& path, GatewayConfig& cfg) {
 }
 
 bool parse_args(int argc, char** argv, GatewayConfig& cfg, std::string& err) {
-    // First pass: check --config
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--config" && i + 1 < argc) {
@@ -231,7 +283,6 @@ bool parse_args(int argc, char** argv, GatewayConfig& cfg, std::string& err) {
         err = "failed to load config file: " + cfg.config_path;
         return false;
     }
-    // Second pass: CLI overrides
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto need_val = [&](std::string& dst) -> bool {
@@ -277,13 +328,27 @@ bool parse_args(int argc, char** argv, GatewayConfig& cfg, std::string& err) {
     return true;
 }
 
+struct OrderMeta {
+    std::string symbol;
+    std::string side;   // "BUY" or "SELL"
+    std::string price;
+    int qty = 0;
+};
+
+struct CancelRef {
+    std::string orig_cl_ord_id;
+    std::string cancel_id;
+};
+
 class GatewayApp {
 public:
     explicit GatewayApp(const GatewayConfig& cfg)
         : cfg_(cfg),
+          start_stamp_(utc_start_stamp()),
           gw_dir_(cfg.run_dir + "/gw"),
           wire_path_(gw_dir_ + "/wire.log"),
           events_path_(gw_dir_ + "/events.jsonl"),
+          journal_path_(gw_dir_ + "/journal.bin"),
           status_path_(gw_dir_ + "/status.json"),
           sock_path_(gw_dir_ + "/gw.sock"),
           session_(kit::Config{cfg.sender, cfg.target, cfg.heartbtint,
@@ -324,6 +389,24 @@ public:
             return 3;
         }
 
+        // Open and replay journal before binding or connecting.
+        try {
+            journal_ = std::make_unique<kit::Journal>(journal_path_);
+        } catch (const std::exception& e) {
+            std::cerr << "gateway error: " << e.what() << "\n";
+            return 3;
+        }
+
+        const auto& opened = journal_->opened();
+        std::uint32_t next_out = 1;
+        std::uint32_t next_in = 1;
+        for (const auto& rec : opened.records) {
+            replay_journal_record(rec);
+            if (rec.next_out > 0) next_out = rec.next_out;
+            if (rec.next_in > 0) next_in = rec.next_in;
+        }
+        session_.restore(next_out, next_in);
+
         if (!open_ctl_socket()) {
             return 3;
         }
@@ -333,6 +416,13 @@ public:
                       ",\"target\":" + json_escape(cfg_.target) +
                       ",\"heartbtint\":" + std::to_string(cfg_.heartbtint) +
                       ",\"stale_after_s\":" + std::to_string(cfg_.stale_after_s));
+
+        const char* j_ev = opened.created ? "journal_created"
+                          : (opened.truncated ? "journal_truncated" : "journal_restored");
+        log_event_raw(j_ev,
+                      "\"records\":" + std::to_string(opened.records.size()) +
+                      ",\"next_out\":" + std::to_string(session_.next_out()) +
+                      ",\"next_in\":" + std::to_string(session_.next_in()));
 
         write_status();
         last_status_ms_ = mono_ms_now();
@@ -360,7 +450,7 @@ public:
                 }
             }
 
-            if (!stopping_ && !manual_logout_ &&
+            if (!stopping_ && !manual_logout_ && !halted_local_ &&
                 tcp_fd_ < 0 && session_.state() == kit::State::Disconnected &&
                 now_ms >= next_reconnect_ms_) {
                 start_connect(now_ms);
@@ -420,10 +510,141 @@ public:
         }
 
         write_status();
-        return (session_.state() == kit::State::Halted) ? 2 : 0;
+        return (session_.state() == kit::State::Halted || halted_local_) ? 2 : 0;
     }
 
 private:
+    std::string next_cl_ord_id() {
+        ++cl_ord_seq_;
+        return "G" + start_stamp_ + "-" + std::to_string(cl_ord_seq_);
+    }
+
+    void record_order(const std::string& id, const std::string& symbol,
+                      const std::string& side_word, int qty,
+                      const std::string& price, std::uint32_t seq) {
+        orders_.add(id, symbol, side_word, qty, price);
+        order_meta_[id] = OrderMeta{symbol, side_word, price, qty};
+        order_list_.push_back(id);
+        if (seq > 0) seq_to_order_[seq] = id;
+    }
+
+    void replay_journal_record(const kit::Record& rec) {
+        if (rec.type == kit::Rec::OUT || rec.type == kit::Rec::IN) {
+            kit::Decoder dec;
+            const kit::Decoded d = dec.feed(rec.payload.data(), rec.payload.size());
+            if (d.messages.empty()) return;
+            const kit::Message& msg = d.messages[0];
+            const std::string mt = msg.get(35);
+            std::uint32_t seq = 0;
+            parse_u32(msg.get(34), &seq);
+
+            if (rec.type == kit::Rec::OUT) {
+                if (mt == "D") {
+                    int qty = 0;
+                    parse_int(msg.get(38), &qty);
+                    const std::string side_word = (msg.get(54) == "2") ? "SELL" : "BUY";
+                    record_order(msg.get(11), msg.get(55), side_word, qty, msg.get(44), seq);
+                } else if (mt == "F") {
+                    const std::string orig = msg.get(41);
+                    const std::string cid = msg.get(11);
+                    orders_.request_cancel(orig, cid);
+                    if (seq > 0) seq_to_cancel_[seq] = CancelRef{orig, cid};
+                }
+            } else {
+                apply_app_message(msg, false);
+            }
+        } else if (rec.type == kit::Rec::MARK) {
+            if (rec.payload.rfind("NOT_DELIVERED ", 0) == 0) {
+                orders_.mark_not_delivered(rec.payload.substr(14));
+            } else if (rec.payload.rfind("CANCEL_NOT_DELIVERED ", 0) == 0) {
+                orders_.cancel_not_delivered(rec.payload.substr(21));
+            }
+        }
+    }
+
+    void log_order_event(const std::string& ev, const std::string& cl_ord_id,
+                         const std::string& from_state, const std::string& to_state,
+                         const std::string& exec_id, const std::string& detail = "") {
+        if (ev == "order_state") {
+            log_event_raw("order_state",
+                          "\"cl_ord_id\":" + json_escape(cl_ord_id) +
+                          ",\"from\":" + json_escape(from_state) +
+                          ",\"to\":" + json_escape(to_state) +
+                          ",\"exec_id\":" + (exec_id.empty() ? "null" : json_escape(exec_id)));
+        } else {
+            log_event_raw(ev,
+                          "\"cl_ord_id\":" + json_escape(cl_ord_id) +
+                          ",\"detail\":" + json_escape(detail));
+        }
+    }
+
+    void apply_app_message(const kit::Message& msg, bool emit_logs) {
+        const std::string mt = msg.get(35);
+        if (mt == "8") {
+            kit::Report r;
+            r.cl_ord_id = msg.get(11);
+            r.orig_cl_ord_id = msg.get(41);
+            r.exec_id = msg.get(17);
+            const std::string et = msg.get(150);
+            r.exec_type = et.empty() ? '\0' : et[0];
+            parse_int(msg.get(14), &r.cum);
+            parse_int(msg.get(151), &r.leaves);
+
+            const std::string key = !r.orig_cl_ord_id.empty() ? r.orig_cl_ord_id : r.cl_ord_id;
+            const kit::Order* before = orders_.find(key);
+            const std::string prev_shown = before ? before->shown() : "";
+            const kit::Events evs = orders_.on_report(r);
+            if (!emit_logs) return;
+            const kit::Order* after = orders_.find(key);
+            const std::string next_shown = after ? after->shown() : prev_shown;
+            for (const auto& ev : evs) {
+                if (ev == "order_state") {
+                    log_order_event(ev, key, prev_shown, next_shown, r.exec_id);
+                } else {
+                    log_order_event(ev, key, prev_shown, next_shown, r.exec_id,
+                                    "exec_type=" + et + " exec_id=" + r.exec_id);
+                }
+            }
+        } else if (mt == "9") {
+            const std::string orig = msg.get(41);
+            int reason = -1;
+            parse_int(msg.get(102), &reason);
+            const kit::Order* before = orders_.find(orig);
+            const std::string prev_shown = before ? before->shown() : "";
+            const kit::Events evs = orders_.on_cancel_reject(orig, reason);
+            if (!emit_logs) return;
+            const kit::Order* after = orders_.find(orig);
+            const std::string next_shown = after ? after->shown() : prev_shown;
+            for (const auto& ev : evs) {
+                log_order_event(ev, orig, prev_shown, next_shown, "",
+                                "cxl_rej_reason=" + std::to_string(reason) +
+                                (msg.get(58).empty() ? "" : " text=" + msg.get(58)));
+            }
+        } else if (mt == "3" || mt == "j") {
+            std::uint32_t ref_seq = 0;
+            if (!parse_u32(msg.get(45), &ref_seq)) return;
+            auto oit = seq_to_order_.find(ref_seq);
+            if (oit != seq_to_order_.end()) {
+                const std::string& oid = oit->second;
+                const kit::Order* before = orders_.find(oid);
+                const std::string prev_shown = before ? before->shown() : "";
+                const kit::Events evs = orders_.on_reject(oid);
+                if (!emit_logs) return;
+                const kit::Order* after = orders_.find(oid);
+                const std::string next_shown = after ? after->shown() : prev_shown;
+                for (const auto& ev : evs) {
+                    log_order_event(ev, oid, prev_shown, next_shown, "");
+                }
+                return;
+            }
+            // Approved decision 10: reject of a pending cancel clears pending_cancel.
+            auto cit = seq_to_cancel_.find(ref_seq);
+            if (cit != seq_to_cancel_.end()) {
+                orders_.on_cancel_reject(cit->second.orig_cl_ord_id, 99);
+            }
+        }
+    }
+
     bool open_ctl_socket() {
         ctl_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0);
         if (ctl_fd_ < 0) {
@@ -463,7 +684,8 @@ private:
     }
 
     void schedule_reconnect(std::int64_t now_ms) {
-        if (manual_logout_ || stopping_ || session_.state() == kit::State::Halted) return;
+        if (manual_logout_ || stopping_ || halted_local_ ||
+            session_.state() == kit::State::Halted) return;
         next_reconnect_ms_ = now_ms + backoff_ms_;
         backoff_ms_ = std::min<std::int64_t>(backoff_ms_ * 2, 30000);
     }
@@ -536,7 +758,34 @@ private:
                 }
                 for (const auto& msg : dec.messages) {
                     log_wire(msg.raw);
-                    apply_actions(session_.on_message(msg, now_ms), now_ms);
+                    const std::uint32_t prev_in = session_.next_in();
+                    const kit::Actions acts = session_.on_message(msg, now_ms);
+                    bool delivered_app = false;
+                    for (const auto& a : acts) {
+                        if (a.kind == kit::Action::Deliver) {
+                            delivered_app = true;
+                            apply_app_message(msg, true);
+                        }
+                    }
+                    // Journal inbound AFTER applying, only if accepted (advanced next_in).
+                    if (session_.next_in() > prev_in && journal_) {
+                        kit::Record rec{kit::Rec::IN, utc_ns_now(),
+                                        session_.next_out(), session_.next_in(), msg.raw};
+                        if (!journal_->append(rec)) {
+                            halted_local_ = true;
+                            last_error_ = "journal_write_failed";
+                            log_event_raw("action_needed",
+                                          "\"reason\":\"journal_write_failed\",\"detail\":\"inbound append failed\"");
+                            close_tcp();
+                            write_status();
+                            break;
+                        }
+                    }
+                    apply_actions(acts, now_ms);
+                    if (delivered_app) {
+                        write_status();
+                        last_status_ms_ = now_ms;
+                    }
                     if (tcp_fd_ < 0) break;
                 }
                 if (tcp_fd_ >= 0 && !tcp_outbuf_.empty()) {
@@ -568,7 +817,9 @@ private:
         }
     }
 
-    void apply_actions(const kit::Actions& actions, std::int64_t now_ms) {
+    bool apply_actions(const kit::Actions& actions, std::int64_t now_ms,
+                       bool* journal_failed = nullptr) {
+        if (journal_failed) *journal_failed = false;
         bool status_dirty = false;
         bool want_disconnect = false;
         for (const auto& a : actions) {
@@ -584,6 +835,21 @@ private:
                         body.emplace_back(kv.first, kv.second);
                     }
                     const std::string raw = kit::encode(body);
+                    // Outbound order of work (§4.7): append to journal FIRST, then send.
+                    if (journal_) {
+                        kit::Record rec{kit::Rec::OUT, utc_ns_now(),
+                                        a.seq + 1, session_.next_in(), raw};
+                        if (!journal_->append(rec)) {
+                            if (journal_failed) *journal_failed = true;
+                            halted_local_ = true;
+                            last_error_ = "journal_write_failed";
+                            log_event_raw("action_needed",
+                                          "\"reason\":\"journal_write_failed\",\"detail\":\"outbound append failed\"");
+                            want_disconnect = true;
+                            status_dirty = true;
+                            break;
+                        }
+                    }
                     log_wire(raw);
                     tcp_outbuf_ += raw;
                     break;
@@ -619,8 +885,7 @@ private:
             }
         }
         if (want_disconnect) {
-            // Best-effort flush (e.g., Logout frame) before closing socket.
-            if (tcp_fd_ >= 0 && !tcp_outbuf_.empty()) {
+            if (!halted_local_ && tcp_fd_ >= 0 && !tcp_outbuf_.empty()) {
                 ::send(tcp_fd_, tcp_outbuf_.data(), tcp_outbuf_.size(), MSG_NOSIGNAL);
                 tcp_outbuf_.clear();
             }
@@ -632,6 +897,7 @@ private:
             write_status();
             last_status_ms_ = now_ms;
         }
+        return !halted_local_;
     }
 
     void begin_stop(std::int64_t now_ms) {
@@ -654,7 +920,6 @@ private:
                 if (errno == EAGAIN || errno == EWOULDBLOCK) return;
                 return;
             }
-            // One request per connection (<= 512 bytes), read with short poll.
             std::string req;
             char buf[514];
             bool overflow = false;
@@ -685,8 +950,103 @@ private:
         std::istringstream iss(line);
         std::string verb;
         iss >> verb;
+
         if (verb == "STATUS") {
             return build_status_json();
+        }
+        if (verb == "NEW") {
+            std::string symbol, side_word, qty_str, price_str, extra;
+            if (!(iss >> symbol >> side_word >> qty_str >> price_str) || (iss >> extra)) {
+                return "{\"ok\":false,\"error\":\"bad_request\"}";
+            }
+            if (side_word != "BUY" && side_word != "SELL") {
+                return "{\"ok\":false,\"error\":\"bad_request\"}";
+            }
+            int qty = 0;
+            if (!parse_int(qty_str, &qty) || qty <= 0 || !valid_price_str(price_str)) {
+                return "{\"ok\":false,\"error\":\"bad_request\"}";
+            }
+            if (session_.state() != kit::State::Active || halted_local_) {
+                return "{\"ok\":false,\"error\":\"session_not_active\"}";
+            }
+
+            const std::string cid = next_cl_ord_id();
+            const std::string side_fix = (side_word == "BUY") ? "1" : "2";
+            const std::map<int, std::string> body = {
+                {11, cid},
+                {55, symbol},
+                {54, side_fix},
+                {60, utc_fix_ms()},
+                {38, std::to_string(qty)},
+                {40, "2"},
+                {44, price_str},
+            };
+            const kit::Actions acts = session_.send_app("D", body, now_ms);
+            if (acts.empty()) {
+                return "{\"ok\":false,\"error\":\"session_not_active\"}";
+            }
+            bool jfail = false;
+            apply_actions(acts, now_ms, &jfail);
+            if (jfail) {
+                return "{\"ok\":false,\"error\":\"journal_write_failed\"}";
+            }
+            record_order(cid, symbol, side_word, qty, price_str, acts[0].seq);
+            log_order_event("order_state", cid, "", "PENDING_NEW", "");
+            flush_tcp_outbuf(now_ms);
+            write_status();
+            last_status_ms_ = now_ms;
+            return "{\"ok\":true,\"cl_ord_id\":" + json_escape(cid) + "}";
+        }
+        if (verb == "CANCEL") {
+            std::string orig_id, extra;
+            if (!(iss >> orig_id) || (iss >> extra)) {
+                return "{\"ok\":false,\"error\":\"bad_request\"}";
+            }
+            if (session_.state() != kit::State::Active || halted_local_) {
+                return "{\"ok\":false,\"error\":\"session_not_active\"}";
+            }
+            const kit::Order* ord = orders_.find(orig_id);
+            if (ord == nullptr) {
+                return "{\"ok\":false,\"error\":\"unknown_order\"}";
+            }
+            if (ord->exec_state != "NEW" && ord->exec_state != "PARTIAL") {
+                return "{\"ok\":false,\"error\":\"not_cancellable\"}";
+            }
+            if (ord->pending_cancel) {
+                return "{\"ok\":false,\"error\":\"cancel_already_pending\"}";
+            }
+            const auto mit = order_meta_.find(orig_id);
+            if (mit == order_meta_.end()) {
+                return "{\"ok\":false,\"error\":\"unknown_order\"}";
+            }
+            const OrderMeta& meta = mit->second;
+            const std::string cancel_id = next_cl_ord_id();
+            const std::string side_fix = (meta.side == "BUY") ? "1" : "2";
+            const std::map<int, std::string> body = {
+                {41, orig_id},
+                {11, cancel_id},
+                {55, meta.symbol},
+                {54, side_fix},
+                {60, utc_fix_ms()},
+                {38, std::to_string(meta.qty)},
+            };
+            const kit::Actions acts = session_.send_app("F", body, now_ms);
+            if (acts.empty()) {
+                return "{\"ok\":false,\"error\":\"session_not_active\"}";
+            }
+            bool jfail = false;
+            apply_actions(acts, now_ms, &jfail);
+            if (jfail) {
+                return "{\"ok\":false,\"error\":\"journal_write_failed\"}";
+            }
+            const std::string prev_shown = ord->shown();
+            orders_.request_cancel(orig_id, cancel_id);
+            seq_to_cancel_[acts[0].seq] = CancelRef{orig_id, cancel_id};
+            log_order_event("order_state", orig_id, prev_shown, "PENDING_CANCEL", "");
+            flush_tcp_outbuf(now_ms);
+            write_status();
+            last_status_ms_ = now_ms;
+            return "{\"ok\":true,\"cl_ord_id\":" + json_escape(cancel_id) + "}";
         }
         if (verb == "LOGOUT") {
             manual_logout_ = true;
@@ -699,7 +1059,7 @@ private:
             return "{\"ok\":true}";
         }
         if (verb == "LOGON") {
-            if (session_.state() == kit::State::Halted) {
+            if (session_.state() == kit::State::Halted || halted_local_) {
                 return "{\"ok\":false,\"error\":\"session_not_active\"}";
             }
             manual_logout_ = false;
@@ -735,12 +1095,33 @@ private:
     }
 
     std::string build_status_json() const {
+        std::string orders_json = "[";
+        bool first = true;
+        for (const auto& cid : order_list_) {
+            const kit::Order* ord = orders_.find(cid);
+            const auto mit = order_meta_.find(cid);
+            if (!ord || mit == order_meta_.end()) continue;
+            if (!first) orders_json.push_back(',');
+            first = false;
+            const OrderMeta& m = mit->second;
+            orders_json += "{\"cl_ord_id\":" + json_escape(cid) +
+                           ",\"symbol\":" + json_escape(m.symbol) +
+                           ",\"side\":" + json_escape(m.side) +
+                           ",\"qty\":" + std::to_string(ord->qty) +
+                           ",\"price\":" + json_escape(m.price) +
+                           ",\"state\":" + json_escape(ord->shown()) +
+                           ",\"cum_qty\":" + std::to_string(ord->cum) +
+                           ",\"leaves_qty\":" + std::to_string(ord->leaves) + "}";
+        }
+        orders_json.push_back(']');
+
+        const char* st_str = halted_local_ ? "Halted" : state_name(session_.state());
         return "{\"ts\":" + json_escape(utc_iso_us()) +
                ",\"component\":\"gateway\""
-               ",\"state\":" + json_escape(state_name(session_.state())) +
+               ",\"state\":" + json_escape(st_str) +
                ",\"next_out\":" + std::to_string(session_.next_out()) +
                ",\"next_in\":" + std::to_string(session_.next_in()) +
-               ",\"orders\":[]"
+               ",\"orders\":" + orders_json +
                ",\"last_error\":" + (last_error_.empty() ? "null" : json_escape(last_error_)) +
                "}";
     }
@@ -760,9 +1141,11 @@ private:
     }
 
     GatewayConfig cfg_;
+    std::string start_stamp_;
     std::string gw_dir_;
     std::string wire_path_;
     std::string events_path_;
+    std::string journal_path_;
     std::string status_path_;
     std::string sock_path_;
     int wire_fd_ = -1;
@@ -773,8 +1156,16 @@ private:
     std::string tcp_outbuf_;
     std::unique_ptr<kit::Decoder> decoder_ = std::make_unique<kit::Decoder>();
     kit::Session session_;
+    std::unique_ptr<kit::Journal> journal_;
+    kit::OrderStore orders_;
+    std::unordered_map<std::string, OrderMeta> order_meta_;
+    std::vector<std::string> order_list_;
+    std::unordered_map<std::uint32_t, std::string> seq_to_order_;
+    std::unordered_map<std::uint32_t, CancelRef> seq_to_cancel_;
+    std::uint64_t cl_ord_seq_ = 0;
 
     bool manual_logout_ = false;
+    bool halted_local_ = false;
     bool stopping_ = false;
     std::int64_t stop_deadline_ms_ = 0;
     std::int64_t backoff_ms_ = 1000;

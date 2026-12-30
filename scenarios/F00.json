@@ -1,0 +1,53 @@
+{
+    "name": "F00",
+    "steps": [
+        [
+            "wait_state",
+            "Active"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            50,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O1",
+            "FILLED"
+        ],
+        [
+            "new",
+            "ACME",
+            "BUY",
+            500,
+            "10.0000"
+        ],
+        [
+            "wait_order",
+            "O2",
+            "NEW"
+        ],
+        [
+            "cancel",
+            "O2"
+        ],
+        [
+            "wait_order",
+            "O2",
+            "CANCELED"
+        ],
+        [
+            "stop"
+        ]
+    ],
+    "expect": {
+        "exit_code": 0,
+        "orders": {
+            "O1": "FILLED",
+            "O2": "CANCELED"
+        },
+        "findings": []
+    }
+}
